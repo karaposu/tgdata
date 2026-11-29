@@ -76,3 +76,18 @@ All are verifiable offline against Telethon 1.45.0's real `_call` and download i
 - Two groups fail on every read now.
 - This may be the whole fix, and it is the cheapest of #78's four parts: no format, protocol or consumer change.
 - Its result tells us how urgent #81 is.
+
+## Known Blockers
+
+### Does tolerance get the failing files through? — CLOSED (no)
+**What must be known:** whether the files that block the stuck reads complete when file chunks wait out short flood waits and retry server timeouts.
+**Why it blocks planning:** if they don't, this change does not address the failures that motivate it, and the plan's steps have nothing to fix.
+**Found by:** /critic-d on plan.md, 2026-11-29 (REORDER — TEST BEFORE BUILD); answered by the experiment the same day.
+**Answer:** no. The file that blocks each stuck read is a photo.
+- With generous tolerance it never returns a byte: repeated short flood waits on one account, repeated 503 `Timeout`s on the other.
+- The same photo fails on both accounts and over both transports.
+- Neighbouring files on the same data centre download fine.
+- The same reads have failed this way for four weeks.
+
+The failure lives in the file, where #81 (skip with a marker) acts, not in pacing. No observed failure is one that tolerance rescues. Full record: `critic.md`, the `Result:` line.
+

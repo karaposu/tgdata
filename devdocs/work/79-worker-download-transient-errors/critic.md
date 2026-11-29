@@ -36,6 +36,21 @@ Passing result: the video completes on at least one affected account. The record
             with its bounds set from those numbers, and with Risk 1's time budget folded in.
 ```
 
+Result: FAIL — the file that blocks each stuck read never completes, on either affected account, with tolerance on. 2026-11-29, two rounds on both accounts (five runs).
+- **The failing files are photos, not the videos the experiment named.** The videos completed in both rounds without a single wait or server error, so tolerance never acted on them, and their completion says nothing about it.
+- **The blocking photos never returned a byte.**
+  - On the TCP account, each one got 7 consecutive flood waits of 3–9 s at offset 0, each waited out in full, until the probe's chunk cap.
+  - On the WebSocket account, the same photo got 14 consecutive 503 `Timeout`s, each arriving after about 7.3 s, over about 137 s, in both rounds.
+- **It is the file, not the account, the connection or pacing:**
+  - the same photo fails on both accounts, over both transports;
+  - on the WebSocket account it failed two seconds after three neighbouring photos on the same data centre downloaded on the same connection;
+  - routing downloads through the alternative `-1` web hostnames changed nothing.
+- **Time does not clear it.** The flood-wait runs stopped at the count cap (about 40 s), not the 10-minute budget. But reads from those positions had already failed on flood waits 42 times between 2026-10-31 and 2026-11-28, cycles hours or days apart.
+
+So: DO NOT IMPLEMENT — WRONG LAYER, as the disqualifying result defines. The stuck reads belong to #81 (skip with a marker), and the 14-minute hang belongs to #80 (deadline).
+
+On the count: 14 timeouts against a cap of 6 is not a miscount. Telethon's download iterator retries a timeout once itself, which calls `_call` again, and the probe's per-call counter restarts. The 7th-to-8th gap is a second shorter than the others: that second is Telethon's own `TIMED_OUT_SLEEP`. This is the layering Risk 1 predicted.
+
 ## High level summary
 
 The plan's mechanism is sound, and the offline prototype proves it in the real code composition:
