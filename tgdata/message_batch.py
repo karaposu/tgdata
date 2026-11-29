@@ -1,7 +1,12 @@
-"""The explicit, portable v1 message-batch value.
+"""The explicit, portable message-batch value (wire versions 1 and 2).
 
 The identity covers canonical payload bytes without the batch_id field. It is
 an identity for a saved observation, not for a query against changing history.
+
+Version 2 exists only for content: a download-mode batch that keeps a record
+whose file was not obtained carries a file mark (media.not_downloaded) instead
+of a blob. The version is derived from the records, never chosen by a caller,
+so every batch without a mark stays byte-identical version 1.
 """
 
 import copy
@@ -15,7 +20,8 @@ from .batch_files import save_manifest
 
 
 SCHEMA = 'tgdata.message-batch'
-VERSION = 1
+VERSION = 1             # every value without a file mark
+MARKED_VERSION = 2      # written only when a record holds a file mark
 MAX_BATCH_MESSAGES = 10000
 MAX_MESSAGE_ID = (1 << 31) - 1
 MAX_LONG = (1 << 63) - 1
@@ -35,6 +41,11 @@ _MEDIA_KINDS = frozenset({
     'webpage', 'contact', 'geo', 'poll', 'other',
 })
 DOWNLOAD_KINDS = frozenset({'photo', 'video', 'video_note', 'gif', 'audio', 'voice', 'document', 'sticker'})
+_MARK = 'not_downloaded'
+_MARK_KEYS = frozenset({'reason', 'error'})
+MARK_REASONS = frozenset({'refused'})
+# Telegram's bounded error name, as the worker publishes it; never exception text.
+_ERROR_NAME = re.compile(r'[A-Za-z_][A-Za-z_0-9]{0,127}\Z')
 
 
 class BatchFormatError(ValueError):
@@ -103,8 +114,32 @@ def _date(value, name):
         raise BatchFormatError('{} must be a canonical UTC timestamp or null'.format(name)) from None
 
 
-def _validate_record(record, media_mode):
-    """Validate one prepared record before it can advance a read's cursor."""
+def _marked(record):
+    """Whether a record's media holds a file mark (no structural validation)."""
+    media = record.get('media') if type(record) is dict else None
+    return type(media) is dict and _MARK in media
+
+
+def _content_version(records):
+    """The one version rule for batches, posts and views: 2 iff a file mark."""
+    return MARKED_VERSION if any(_marked(record) for record in records) else VERSION
+
+
+def _validate_mark(mark):
+    _keys(mark, _MARK_KEYS, 'media.not_downloaded')
+    if type(mark['reason']) is not str or mark['reason'] not in MARK_REASONS:
+        raise BatchFormatError('media.not_downloaded.reason is unsupported')
+    error = mark['error']
+    if error is not None and (type(error) is not str or not _ERROR_NAME.fullmatch(error)):
+        raise BatchFormatError('media.not_downloaded.error must be a bounded error name or null')
+
+
+def _validate_record(record, media_mode, *, marks=False):
+    """Validate one prepared record before it can advance a read's cursor.
+
+    marks admits a file mark, which only a version-2 value may hold. In download
+    mode a downloadable attachment has exactly one of a blob or a file mark.
+    """
     _keys(record, _RECORD_KEYS, 'message')
     ident = _identifier(record['id'], 'message.id', 1, MAX_MESSAGE_ID)
     if record['kind'] not in ('message', 'service'):
@@ -130,7 +165,10 @@ def _validate_record(record, media_mode):
     media = record['media']
     if media is None:
         return ident
-    _keys(media, _MEDIA_KEYS, 'message.media')
+    marked = type(media) is dict and _MARK in media
+    if marked and not marks:
+        raise BatchFormatError('file marks require a version-2 value')
+    _keys(media, _MEDIA_KEYS | {_MARK} if marked else _MEDIA_KEYS, 'message.media')
     if type(media['kind']) is not str or media['kind'] not in _MEDIA_KINDS:
         raise BatchFormatError('media.kind is unsupported')
     _identifier(media['id'], 'media.id', nullable=True)
@@ -143,7 +181,13 @@ def _validate_record(record, media_mode):
         raise BatchFormatError('downloadable media requires a supported kind and asset ID')
     blob = media['blob']
     required = media_mode == 'download' and media['downloadable']
-    if (blob is not None) != required:
+    if marked:
+        if not required:
+            raise BatchFormatError('a file mark requires a downloadable attachment in download mode')
+        if blob is not None:
+            raise BatchFormatError('media cannot have both a blob and a file mark')
+        _validate_mark(media[_MARK])
+    elif (blob is not None) != required:
         raise BatchFormatError('media blob does not match the batch mode and downloadability')
     if blob is not None:
         _keys(blob, frozenset({'sha256', 'size', 'path'}), 'media.blob')
@@ -172,7 +216,8 @@ def _payload_digest(document):
 
 def _validate_document(document):
     _keys(document, _ENVELOPE_KEYS, 'batch')
-    if document['schema'] != SCHEMA or type(document['version']) is not int or document['version'] != VERSION:
+    version = document['version']
+    if document['schema'] != SCHEMA or type(version) is not int or version not in (VERSION, MARKED_VERSION):
         raise BatchFormatError('unsupported message-batch schema or version')
     _digest(document['batch_id'], 'batch_id')
     _identifier(document['chat_id'], 'chat_id', MIN_LONG, -1)
@@ -187,10 +232,12 @@ def _validate_document(document):
         raise BatchFormatError('messages must be a list of at most 10000 records')
     last = after
     for record in messages:
-        ident = _validate_record(record, document['media_mode'])
+        ident = _validate_record(record, document['media_mode'], marks=version == MARKED_VERSION)
         if ident <= last:
             raise BatchFormatError('message IDs must increase strictly after the input cursor')
         last = ident
+    if version != _content_version(messages):
+        raise BatchFormatError('message-batch version does not match its file marks')
     if following != last:
         raise BatchFormatError('next_after_id must equal the last prepared ID or the input cursor')
     if document['stop_reason'] == 'limit' and not messages:
@@ -214,7 +261,9 @@ def _invalid_constant(_):
 
 @dataclass(frozen=True, init=False)
 class MessageBatch:
-    """An immutable v1 snapshot; dictionary/message access returns copies.
+    """An immutable snapshot; dictionary/message access returns copies.
+
+    Version 1, or version 2 exactly when a record holds a file mark.
 
     Use get_message_batch() to read or from_json() to reload. The constructor
     validates a full envelope, including its supplied batch_id.
@@ -233,7 +282,7 @@ class MessageBatch:
     @classmethod
     def _from_records(cls, chat_id, after_id, records, media_mode, stop_reason):
         document = {
-            'schema': SCHEMA, 'version': VERSION, 'chat_id': str(chat_id),
+            'schema': SCHEMA, 'version': _content_version(records), 'chat_id': str(chat_id),
             'after_id': str(after_id),
             'next_after_id': records[-1]['id'] if records else str(after_id),
             'media_mode': media_mode, 'stop_reason': stop_reason, 'messages': records,
@@ -270,6 +319,10 @@ class MessageBatch:
     @property
     def batch_id(self):
         return self.to_dict()['batch_id']
+
+    @property
+    def version(self):
+        return self.to_dict()['version']
 
     @property
     def chat_id(self):

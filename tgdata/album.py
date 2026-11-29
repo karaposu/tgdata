@@ -10,8 +10,8 @@ import hashlib
 import json
 
 from .message_batch import (
-    MessageBatch, BatchFormatError, MIN_LONG, _canonical, _digest, _identifier,
-    _invalid_constant, _json_pairs, _keys, _validate_record,
+    MessageBatch, BatchFormatError, MARKED_VERSION, MIN_LONG, _canonical, _content_version,
+    _digest, _identifier, _invalid_constant, _json_pairs, _keys, _validate_record,
 )
 
 
@@ -58,7 +58,8 @@ def _revision(value):
 
 def _validate(value, max_members):
     _keys(value, _KEYS, 'post')
-    if value['schema'] != 'tgdata.telegram-post' or type(value['version']) is not int or value['version'] != 1:
+    version = value['version']
+    if value['schema'] != 'tgdata.telegram-post' or type(version) is not int or version not in (1, MARKED_VERSION):
         raise AlbumAssemblyError('unsupported post schema or version')
     _identifier(value['chat_id'], 'post.chat_id', MIN_LONG, -1)
     _identifier(value['grouped_id'], 'post.grouped_id', nullable=True)
@@ -75,12 +76,14 @@ def _validate(value, max_members):
         raise AlbumAssemblyError('an ungrouped post must have one member')
     last = 0
     for member in members:
-        ident = _validate_record(member, value['media_mode'])
+        ident = _validate_record(member, value['media_mode'], marks=version == MARKED_VERSION)
         if ident <= last:
             raise AlbumAssemblyError('member IDs must increase strictly')
         last = ident
         if member['grouped_id'] != value['grouped_id'] or _identity(value['chat_id'], member) != value['post_id']:
             raise AlbumAssemblyError('member does not match post identity')
+    if version != _content_version(members):
+        raise AlbumAssemblyError('post version does not match its file marks')
     if value['revision'] != _revision(value):
         raise AlbumAssemblyError('post revision does not match content')
 
@@ -232,7 +235,7 @@ def assemble_albums(batch, *, previous, max_members=DEFAULT_MAX_MEMBERS, max_byt
             raise AlbumAssemblyError('a member appears in conflicting posts')
         seen_ids.update(members)
         ordered = sorted(members.values(), key=lambda row: int(row['id']))
-        document = dict(schema='tgdata.telegram-post', version=1, post_id=key,
+        document = dict(schema='tgdata.telegram-post', version=_content_version(ordered), post_id=key,
                         chat_id=value['chat_id'], grouped_id=incoming[0]['grouped_id'],
                         media_mode=value['media_mode'],
                         membership='unconfirmed' if incoming[0]['grouped_id'] is not None else 'single',
