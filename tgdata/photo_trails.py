@@ -13,7 +13,7 @@ from .album import (
     _limits as _album_limits, _bytes as _album_bytes, _revision,
 )
 from .message_batch import (
-    BatchFormatError, MAX_MESSAGE_ID, _canonical, _digest, _keys,
+    BatchFormatError, MARKED_VERSION, MAX_MESSAGE_ID, _canonical, _content_version, _digest, _keys,
     _json_pairs, _invalid_constant,
 )
 
@@ -22,6 +22,12 @@ _POLICY_KEYS = frozenset({'enabled', 'gap_seconds', 'max_span_seconds', 'max_pho
 _VIEW_KEYS = frozenset({'schema', 'version', 'revision', 'algorithm', 'policy',
                         'status', 'posts', 'groups', 'folded_posts', 'folded_photos'})
 _ALGORITHM = 'same-user-photo-trail/v1'
+
+
+def _view_version(documents):
+    # The batch's one version rule over every embedded original member: a view
+    # is version 2 exactly when it embeds a post holding a file mark.
+    return _content_version([member for document in documents for member in document['members']])
 
 
 class PhotoTrailError(ValueError):
@@ -268,7 +274,7 @@ class PhotoTrailView:
             _bytes(encoded, max_bytes)
             value = json.loads(encoded)
             if (value['schema'] != 'tgdata.photo-trail-view' or type(value['version']) is not int
-                    or value['version'] != 1 or value['algorithm'] != _ALGORITHM
+                    or value['version'] not in (1, MARKED_VERSION) or value['algorithm'] != _ALGORITHM
                     or value['status'] != 'provisional'):
                 raise PhotoTrailError('unsupported photo-trail schema, algorithm or status')
             _digest(value['revision'], 'view.revision')
@@ -279,6 +285,8 @@ class PhotoTrailView:
             if len(set(keys)) != len(keys) or documents != sorted(documents, key=_order):
                 raise PhotoTrailError('original posts must be unique and canonically ordered')
             _unique_members(documents)
+            if value['version'] != _view_version(documents):
+                raise PhotoTrailError('view version does not match its posts')
             groups, folded_posts, folded_photos = _relation(documents, policy)
             for name in ('folded_posts', 'folded_photos'):
                 if type(value[name]) is not int or not 0 <= value[name] <= max_members:
@@ -380,7 +388,7 @@ def fold_photo_trails(posts, *, policy=None, max_members=DEFAULT_MAX_MEMBERS, ma
     documents = sorted(by_key.values(), key=_order)
     _unique_members(documents)
     groups, folded_posts, folded_photos = _relation(documents, policy)
-    document = dict(schema='tgdata.photo-trail-view', version=1, algorithm=_ALGORITHM,
+    document = dict(schema='tgdata.photo-trail-view', version=_view_version(documents), algorithm=_ALGORITHM,
                     status='provisional', policy=policy.to_dict(), posts=documents,
                     groups=groups, folded_posts=folded_posts, folded_photos=folded_photos)
     try:

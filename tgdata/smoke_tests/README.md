@@ -220,6 +220,35 @@ temp folder. Without it, the TLS items are reported SKIPPED.
 **Item 11 is a canary: RUN IT AFTER ANY TELETHON UPGRADE.** It checks the Telethon
 internals the transport relies on.
 
+### Refused files (offline)
+
+`python -m tgdata.smoke_tests.test_51_refused_files` checks a worker media read with
+`max_refused_files` (#81), using Telethon's own `_call` and download iterator over
+synthetic replies, real files and no sockets.
+
+- **Unmarked identity:** batches, an interrupted prefix, posts, a photo-trail view, a
+  worker media read and a `get_message_batch` download read keep the exact bytes and
+  ids captured from tgdata 0.1.6, with the parameter absent, 0, or unused.
+- **The version-2 format:** exactly one of a blob or a `not_downloaded` mark; every
+  illegal combination refused; version 2 only when a mark is present; 0.1.6's own
+  check refuses it clearly.
+- **Marking:** `FLOOD_WAIT_X` and a 503 `Timeout` on a file's own request mark it and
+  the read continues. The cap re-raises the next refusal's own error with the marked
+  prefix. Waits raised locally, answers about other requests, premium and frozen
+  waits, account verdicts, connection cuts, local I/O, size mismatches and the read
+  budget fail as before. A marked read emits no health frame.
+- **Strict parameter:** booleans, out-of-range values and use without `download_media`
+  are refused.
+- **Containers and persisted state:** posts and views at version 2 only with a mark,
+  idempotent replay, conflicts on a changed re-observation, and sync and backfill
+  pending replay of a version-2 batch.
+
+**Its canaries: RUN THEM AFTER ANY TELETHON UPGRADE.** They are
+`test_canary_timeout_marks_after_telethons_single_retry` (the iterator retries a timeout
+once) and `test_canary_strict_client_flood_memory_is_inert` (the strict client never
+refuses the next file locally), plus test_37's `test_real_sender_attaches_the_sent_request`
+(a file-chunk error carries the sent `InvokeWithoutUpdatesRequest`).
+
 ### Run Individual Test:
 ```bash
 # Basic tests

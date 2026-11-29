@@ -30,19 +30,27 @@ from tgdata.smoke_tests import test_37_worker as f
 
 PHOTO = b'photo-bytes\x00' * 701
 VIDEO = bytes(range(256)) * 601
-ASSET_PHOTO, ASSET_VIDEO = 9001, 9002
+SECOND_PHOTO = b'second-photo\x00' * 503
+ASSET_PHOTO, ASSET_VIDEO, ASSET_SECOND_PHOTO = 9001, 9002, 9003
 
 
-def media_messages():
+def media_messages(third=False):
     photo = f.b.photo(101, sizes=[types.PhotoSize('w', 100, 100, len(PHOTO))])
     photo.media.photo.id = ASSET_PHOTO
     video = f.b.document(102, asset_id=ASSET_VIDEO, data=VIDEO, mime='video/mp4')
     video.media.document.attributes.append(types.DocumentAttributeVideo(2, 100, 100))
-    return [photo, video]
+    if not third:
+        return [photo, video]
+    second = f.b.photo(103, sizes=[types.PhotoSize('w', 100, 100, len(SECOND_PHOTO))])
+    second.media.photo.id = ASSET_SECOND_PHOTO
+    return [photo, video, second]
 
 
-def configure_media(item):
-    item.scripts['GetHistoryRequest'] = [f.b.f.response(list(reversed(media_messages())))]
+def configure_media(item, third=False):
+    # Optional, for per-file failures: item.file_errors = {asset_id: error}
+    # fails each listed asset with its own object. Unset, fail_asset/file_error
+    # behave as before; third adds a second photo (message 103).
+    item.scripts['GetHistoryRequest'] = [f.b.f.response(list(reversed(media_messages(third))))]
     item.file_requests = []
     def hook(client, sender):
         original = sender.send
@@ -59,13 +67,15 @@ def configure_media(item):
             if getattr(item, 'file_pending', None) is not None:
                 return item.file_pending
             future = asyncio.get_running_loop().create_future()
-            if r.location.id == getattr(item, 'fail_asset', None):
-                error = getattr(item, 'file_error', errors.FloodWaitError(request=r, capture=30))
+            file_errors = getattr(item, 'file_errors', None) or {}
+            if r.location.id in file_errors or r.location.id == getattr(item, 'fail_asset', None):
+                error = (file_errors[r.location.id] if r.location.id in file_errors else
+                         getattr(item, 'file_error', errors.FloodWaitError(request=r, capture=30)))
                 if getattr(item, 'attach_sent_request', False):
                     error.request = request  # As Telethon's sender binds it: the wrapped request sent.
                 future.set_exception(error)
             else:
-                data = {ASSET_PHOTO: PHOTO, ASSET_VIDEO: VIDEO}[r.location.id]
+                data = {ASSET_PHOTO: PHOTO, ASSET_VIDEO: VIDEO, ASSET_SECOND_PHOTO: SECOND_PHOTO}[r.location.id]
                 future.set_result(types.upload.File(types.storage.FileUnknown(), 0,
                                                     data[r.offset:r.offset + r.limit]))
             return future

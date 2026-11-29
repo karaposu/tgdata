@@ -44,7 +44,7 @@ _CODES = frozenset(('invalid_json', 'invalid_envelope', 'invalid_request_id',
 _FIELDS = frozenset(('version', 'request_id', 'account_id', 'operation', 'params',
     'group_id', 'target', 'after_id', 'limit', 'start_date', 'end_date', 'worker_id',
     'accounts', 'config_path', 'session_store', 'label', 'read_budget', 'join_budget',
-    'session', 'input', 'output', 'download_media', 'media_directory'))
+    'session', 'input', 'output', 'download_media', 'media_directory', 'max_refused_files'))
 _IDS = frozenset(('id', 'peer_id', 'user_id', 'account_id', 'expected_account_id',
                   'actual_account_id', 'bot_id', 'query_id', 'target', 'group'))
 _DECIMAL = re.compile(r'-?(?:0|[1-9][0-9]*)\Z')
@@ -133,7 +133,8 @@ def _parameters(operation, params):
             raise WorkerError('invalid_parameters', field='params')
         _parse_target(params['target'])
         return (('target', params['target']),)
-    allowed = {'group_id', 'after_id', 'limit', 'start_date', 'end_date', 'download_media'}
+    allowed = {'group_id', 'after_id', 'limit', 'start_date', 'end_date', 'download_media',
+               'max_refused_files'}
     if 'group_id' not in params or not set(params) <= allowed:
         raise WorkerError('invalid_parameters', field='params')
     media = params.get('download_media', False)
@@ -145,12 +146,19 @@ def _parameters(operation, params):
     limit = params.get('limit', 200)
     if type(limit) is not int or not 1 <= limit <= MAX_READ_MESSAGES:
         raise WorkerError('invalid_parameters', field='limit')
+    # At most `limit` files a download-mode read may keep marked when Telegram
+    # refuses them; 0 (or absent) is today's read, so it adds no option.
+    refused = params.get('max_refused_files', 0)
+    if type(refused) is not int or not 0 <= refused <= limit or (refused and not media):
+        raise WorkerError('invalid_parameters', field='max_refused_files')
     start, end = (_date(params.get(name), name) for name in ('start_date', 'end_date'))
     _HistoryWindow.from_dates(start, end)
     options = dict(group_id=target, after_id=after, limit=limit,
                    start_date=start, end_date=end)
     if media:
         options['download_media'] = True
+    if refused:
+        options['max_refused_files'] = refused
     return tuple(options.items())
 
 
