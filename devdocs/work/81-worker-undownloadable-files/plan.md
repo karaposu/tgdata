@@ -5,6 +5,8 @@ effort: unknown
 
 # Plan — issue #81: keep a message whose file Telegram refuses, marked, instead of failing the read
 
+**Critic folded:** 2026-11-30 — 4 mitigations (5 steps changed, 0 added): Risks 1–4, robust each (`critic.md`).
+
 ## What is the task
 
 A worker media read (`read_batch` with `download_media: true`) must stop failing as a whole when Telegram refuses one file.
@@ -54,9 +56,9 @@ The maintainer's decisions (rule refinement, no re-fetch API, worker-only scope,
 
 ### Execution Blockers
 
-- **What must happen:** the maintainer's explicit go for a live check on an affected account (one worker read with `max_refused_files=1`), with that account's normal reader stopped for exclusive use of the session.
-  - **Who:** the maintainer, and the session operating the account.
-  - **Blocks:** step 10.
+- **What must happen:** the maintainer's explicit go for the live check on **each** affected account (one worker read with `max_refused_files=1` per account), with that account's normal reader stopped for exclusive use of the session. [folded: Risk 1, robust]
+  - **Who:** the maintainer, and the session operating each account.
+  - **Blocks:** step 10. If the go comes before step 4 has been implemented, step 10's observation runs first, as a no-code probe.
   - **Status:** OPEN.
 
 **Not part of this plan's PR:** the release. Version 0.1.8 is the repository's separate release step after merge, following the 0.1.6 pattern (`c3a279e`): `__version__` plus the four exact-version assertions in test_42, test_43, test_45 and test_46, on a `release/0.1.8` branch. Its release notes carry the consumer-first order and the rollback rule; step 9 drafts that text.
@@ -84,16 +86,16 @@ The maintainer's decisions (rule refinement, no re-fetch API, worker-only scope,
 
 | Step | Description | Expected Output |
 |------|-------------|-----------------|
-| 1 | Capture the golden identity of unmarked batches with today's code | `test_51_refused_files.py` with golden canonical JSON and `batch_id`s, passing on 0.1.6 code |
+| 1 | Capture the golden identity of unmarked values with today's code, including two real reads (worker media read, `get_message_batch` download read) | `test_51_refused_files.py` with golden canonical JSON and `batch_id`s, passing on 0.1.6 code |
 | 2 | Format: mark key, closed reason, error pattern, refined rule, version from content, shared helper | `message_batch.py` accepts v1 and v2 exactly as specified; golden still passes |
 | 3 | Containers: album posts and photo-trail views at version 2 only when they hold a marked member | `album.py`, `photo_trails.py` use the shared helper; existing test_42/43 unchanged |
 | 4 | Engine: `max_refused_files` option, the server-answer predicate, the guarded `try` | `batch_engine.py` marks refused files under the cap; off is today's path |
 | 5 | Worker: the `max_refused_files` job parameter | `worker_protocol._parameters` admits it strictly; the worker passes it through |
-| 6 | New tests: format, engine (real Telethon), worker, containers, persisted state, canaries | `test_51_refused_files.py` complete; smoke_tests README updated |
+| 6 | New tests: format, engine (real Telethon), worker, containers, persisted state, canaries; per-asset failures in the media fixture | `test_51_refused_files.py` complete; test_49's `configure_media` extended backward-compatibly; smoke_tests README updated |
 | 7 | Existing suites | every existing suite passes unchanged |
 | 8 | Docs | v2 section, worker parameter, README pointer, album and trail notes, rollback notes |
 | 9 | Verify and draft the release text | full suite, flake check, diff review; the 0.1.8 notes drafted for the release step |
-| 10 | Live check (gated) | one affected worker read passes the refused photo with a mark |
+| 10 | Live check (gated), on each affected account | each read passes the refused photo with a mark, and the next file and history page are answered; results recorded |
 
 ---
 
@@ -111,16 +113,22 @@ Its first section builds a representative set of unmarked batches from fixed rec
 
 It also builds a `TelegramPost` and a `PhotoTrailView` from them (via `assemble_albums` and `fold_photo_trails`).
 
+**Two real reads join the goldens** [folded: Risk 3, robust]. Hand-built values prove only the envelope, so step 1 also records two reads in the real composition: Telethon's iterator, real files, network forbidden.
+- **The worker read:** test_49's media fixture through the real worker (`m.enable`, `m.configure_media`, `s.call(**m.params())`), recording `value['data']`.
+- **The engine read:** test_19's download fixture through `TgData.get_message_batch(..., download_media_to=...)`.
+
+Their goldens are what step 6 asserts against the new code with the parameter absent, at 0, and at ≥ 1 with no refusal. That makes "byte-identical to today's" a comparison with 0.1.6, not new code against itself.
+
 **Recording the golden values.** Run the module once **on the unmodified code**. Record each value's canonical JSON SHA-256 and its `batch_id`, `revision`, as literal constants in the test, with a comment saying they were computed from tgdata 0.1.6. The test asserts the constants. This is criterion 1's golden; it must be captured before step 2 touches `message_batch.py`.
 
 ### Output
-`test_51_refused_files.py` with `test_unmarked_values_keep_their_0_1_6_identity` (and the module scaffold), passing on today's code. Commit it alone, so the golden's provenance is in history.
+`test_51_refused_files.py` with `test_unmarked_values_keep_their_0_1_6_identity` (and the module scaffold), passing on today's code. It covers the constructed values and the two real reads. Commit it alone, so the golden's provenance is in history.
 
 ### Safe in nature
-True. A new test only.
+True. A new test only; it imports test_19's and test_49's fixtures without changing them.
 
 ### Peripheral concepts
-canonical JSON, `batch_id` payload digest, `TelegramPost.revision`, `PhotoTrailView.revision`, `_interrupted_prefix`
+canonical JSON, `batch_id` payload digest, `TelegramPost.revision`, `PhotoTrailView.revision`, `_interrupted_prefix`, test_49's `Setup`/`configure_media`, test_19's download fixture (`instance`, `script_messages`, `document`)
 
 ### Hardness Lvl
 2
@@ -269,6 +277,10 @@ _validate_record(record, mode, marks=_MARK in (media or {}))
 
 **The flag never enters content.** `max_refused_files` is not stored anywhere in the batch.
 
+**The continuation is the premise step 10 tests** [folded: Risk 1, robust]. After a mark, the next request goes out at once: nothing waits, and the strict client's flood memory is inert. Whether Telegram answers it is the one behavioural premise offline tests cannot observe (`critic.md` P-A).
+- **If step 10 fails** (the next file is refused, or the connection drops after the refusal), this continuation reopens. The candidate change is to honour the returned wait before the next request, bounded, using `heartbeat_sleep`. Its tests and docs then change with it.
+- **The format, containers, parameter and docs do not depend on it.**
+
 **Docstrings:** the `fetch_batch` docstring gains one paragraph. `TgData.get_message_batch` is **not** changed (worker-only scope: its ordinary client turns refusals into `ValueError`).
 
 ### Output
@@ -278,7 +290,7 @@ A worker read with `max_refused_files ≥ 1` keeps refused files as marks and co
 False. It edits the single strict batch reader.
 
 ### Peripheral concepts
-the strict owned client options (`connection_engine._account_operation`), Telethon `_DirectDownloadIter._request` (its one timeout retry), `_call`'s 2 s server-error sleep, `download_blob`/`_owned_stream` cleanup, `BatchHeartbeatMixin` observer (beats `request-error`), `health._TELEGRAM_NAMES`, `partial_result` protocol
+the strict owned client options (`connection_engine._account_operation`), Telethon `_DirectDownloadIter._request` (its one timeout retry), `_call`'s 2 s server-error sleep, `download_blob`/`_owned_stream` cleanup, `BatchHeartbeatMixin` observer (beats `request-error`), `health._TELEGRAM_NAMES`, `partial_result` protocol, step 10's live premise P-A (continuation right after a refusal), `heartbeat_sleep`
 
 ### Hardness Lvl
 3
@@ -311,7 +323,13 @@ False. It changes the protocol's accepted parameter set (additively).
 ## Step 6 — New tests: format, engine, worker, containers, persisted state, canaries
 
 ### Proposed changes
-Complete `test_51_refused_files.py`. Reuse test_49's `configure_media` harness (`item.fail_asset`, `item.file_error`, `item.attach_sent_request`) and test_37's `Setup`. Build errors with `rpc_message_to_error(types.RpcError(...), None)` or the error classes. With `attach_sent_request = True`, the fake sender binds the wrapped request, as Telethon's `MTProtoSender` does. Coverage:
+Complete `test_51_refused_files.py`. Reuse test_49's `configure_media` harness (`item.fail_asset`, `item.file_error`, `item.attach_sent_request`) and test_37's `Setup`. Build errors with `rpc_message_to_error(types.RpcError(...), None)` or the error classes. With `attach_sent_request = True`, the fake sender binds the wrapped request, as Telethon's `MTProtoSender` does.
+
+**First, extend the harness backward-compatibly** [folded: Risk 4, robust]. Today it can fail only one asset, with one shared error object, over two messages. That cannot show which refusal ended a read.
+- **Per-asset errors:** an optional `item.file_errors = {asset_id: error}`. When it is absent, `fail_asset`/`file_error` behave exactly as today, so every existing test_49 test is unchanged.
+- **A third message:** an optional third downloadable message (a second photo), so one read can show "mark, then the following file downloads, then a further refusal".
+
+Coverage:
 
 1. **Format** (criteria 2–4):
    - a v2 round-trip;
@@ -322,7 +340,12 @@ Complete `test_51_refused_files.py`. Reuse test_49's `configure_media` harness (
 2. **Engine and worker** (criteria 5–9, real Telethon composition):
    - `FLOOD_WAIT_X` (attached) on the photo → `ok`, two messages, the photo marked `{'reason': 'refused', 'error': 'FLOOD_WAIT_X'}`, the video's blob present and verified on disk, data `version` 2;
    - the 503 `Timeout` → the mark names `Timeout`; exactly two photo `GetFile` sends (Telethon's single retry);
-   - cap exceeded (two refused files, `max_refused_files=1`) → `ok: false`, the original error type, and `partial_result` with the first mark (v2);
+   - cap exceeded (two refused files with **distinct** error objects via `file_errors`, `max_refused_files=1`) [folded: Risk 4, robust]:
+     - `ok: false`;
+     - the raised error `is file_errors[second_asset]`, the second refusal's own object;
+     - `partial_result` is v2 and holds the first mark (`not_downloaded.error == 'FLOOD_WAIT_X'`);
+     - the file between the two refusals has its blob on disk;
+   - a marked read emits no health frame (`events == []`). Downloads bypass the client's `__call__` hook, as `critic_probe_events.py` shows, so the mark is the only trace [folded: Risk 4, robust];
    - each exclusion fails as today with `partial_result` stopping before the file:
      - an unattached `FloodWaitError` (bare request);
      - `FloodPremiumWaitError` (attached);
@@ -331,34 +354,35 @@ Complete `test_51_refused_files.py`. Reuse test_49's `configure_media` harness (
      - an `OSError` from `os.link` (patched, as test_49 does);
      - a declared-size mismatch;
      - `ReadBudgetExceeded` through the reference-refresh path (as test_49);
-   - with the parameter absent or 0, the worker frames are byte-identical to the same read on the same fixture;
-   - an opted-in read that refuses nothing returns the identical `batch_id`;
+   - with the parameter absent, at 0, and at ≥ 1 with no refusal, the worker read's `data` and the `get_message_batch` download read equal **step 1's 0.1.6 goldens** (canonical JSON SHA-256 and `batch_id`), not merely each other [folded: Risk 3, robust];
    - no `.tgdata-media-*` temporary files remain;
    - parameter validation: `True`, `-1`, `limit + 1`, `'1'`, and non-zero without `download_media` → `invalid_parameters`, field `max_refused_files`.
 3. **Containers** (criterion 10):
    - `assemble_albums` over a v2 batch with a marked album member gives post v2;
    - `fold_photo_trails` over it gives view v2, and the marked photo still counts as a photo follower;
    - re-assembling with the same member now carrying a blob raises `AlbumAssemblyError` (conflict);
+   - replaying the identical marked batch through `assemble_albums` and `fold_photo_trails` is idempotent (same `revision`) [folded: Risk 2, robust];
+   - the same member with the same mark but a different `error` name (another account or transport) is refused as a conflict [folded: Risk 2, robust];
    - a post or view with a forged wrong version is refused.
 4. **Persisted state** (criterion 11): `SyncEngine` with a stub reader returning the v2 batch saves it as pending, reloads it (fresh engine on the same `SQLiteSyncStore`) and replays it without touching the media directory for the marked record. The same through `BackfillEngine`'s pending replay, with a stub `read_batch` and an in-memory async store, as test_25 does.
 5. **Canaries** (criterion 12):
-   - a file-chunk error from the strict client carries `InvokeWithoutUpdatesRequest(GetFileRequest)` (via test_37's real-`MTProtoSender` route, `test_real_sender_attaches_the_sent_request`'s technique);
+   - a file-chunk error from the strict client carries `InvokeWithoutUpdatesRequest(GetFileRequest)`: **cite** test_37's existing `test_real_sender_attaches_the_sent_request` as this canary rather than copying it, and name it in the canary list of the smoke-test README [folded: Risk 4, robust];
    - the download iterator retries a timeout exactly once;
    - after a flood-waited file, the next file's `GetFileRequest` is sent, and `client._flood_waited_requests` keys are the wrapper's constructor id (pinned as Telethon 1.45.0 behaviour).
 
 Update `tgdata/smoke_tests/README.md` (the test list and the count).
 
 ### Output
-`test_51_refused_files.py` passes; README lists it.
+`test_51_refused_files.py` passes. test_49's `configure_media` gains the optional `file_errors` mapping and third message, and every existing test_49 test still passes. The README lists test_51 and the canaries.
 
 ### Safe in nature
-True. Tests only.
+False [folded: Risk 4, robust]. It edits test_49's shared fixture, so it can break existing media tests unless the extension stays strictly optional; run test_49 in full after the change.
 
 ### Peripheral concepts
-test_37 `Setup` / `attach_sent_request`, test_49 `configure_media` / `check_files`, test_19 builders, test_25 backfill store fixture, `SQLiteSyncStore`, `rpc_message_to_error`
+test_37 `Setup` / `attach_sent_request`, test_49 `configure_media` / `check_files`, test_19 builders, test_25 backfill store fixture, `SQLiteSyncStore`, `rpc_message_to_error`, step 1's 0.1.6 goldens, worker health frames (`events`), `assemble_albums` / `fold_photo_trails` idempotency
 
 ### Hardness Lvl
-3
+4 [folded: Risk 4, robust]
 
 ---
 
@@ -402,9 +426,15 @@ all batch consumers
   - the download-failure paragraph qualified: unchanged without the parameter;
   - the consumer-first order;
   - the re-fetch pattern: a one-message read, checking the returned id, as a side read that never moves the cursor;
-  - the about 20 s cost per refused 503 file (Telethon's own sleeps and retry).
+  - the about 20 s cost per refused 503 file (Telethon's own sleeps and retry);
+  - **the relay rule** [folded: Risk 2, robust]: persist the reply before acting on it, and after a crash replay the saved reply rather than re-reading the range. A re-read of a range that held marks is a new observation, which album and photo-trail assembly may refuse: a mark later seen as a blob, or a mark with another error name from another account or transport;
+  - **what a mark does not tell** [folded: Risk 2, robust; Risk 6]:
+    - it carries no wait seconds, so an account-wide wait can mark a healthy file;
+    - a stale photo file reference marks too;
+    - a one-message side read usually obtains such a file;
+    - `error` is an opaque bounded name, to be treated as data, not matched against a fixed list.
 - **README "Stable message batches":** one sentence pointing to version 2. The "never passes an unfinished record/file" sentence stays.
-- **`docs/album_assembly.md` and `docs/photo_trails.md`:** posts and views at v2 when they hold marked members; the re-fetch conflict note (a re-fetched member is a new observation, for a separate collection or a deliberate replacement).
+- **`docs/album_assembly.md` and `docs/photo_trails.md`:** posts and views at v2 when they hold marked members; the re-fetch conflict note (a re-fetched member is a new observation, for a separate collection or a deliberate replacement), cross-linked to `docs/worker.md`'s relay rule [folded: Risk 2, robust].
 - **`docs/daily_continuation.md`, `docs/backfill_runs.md`, `docs/backfill_state.md`:** they carry v2 pending batches; the rollback rule (acknowledge pending batches holding marks before rolling back).
 
 ### Output
@@ -446,18 +476,24 @@ CONTRIBUTING step 6 (merge-check) inputs
 
 ---
 
-## Step 10 — Live check (gated)
+## Step 10 — Live check (gated), on each affected account
 
 ### Proposed changes
-With the maintainer's go and exclusive use of an affected account's session:
-- run one worker `read_batch` with `download_media: true` and `max_refused_files: 1` from the position before the refused photo;
-- confirm the reply is `ok` and holds the photo's message with `not_downloaded.error` naming `FLOOD_WAIT_X` or `Timeout`;
-- confirm the next read continues.
+[folded: Risk 1, robust] A defined experiment, run once on **each** affected account: the `FLOOD_WAIT_X` account over TCP, and the 503 `Timeout` account over the proxied WebSocket transport. Each run has the maintainer's go and exclusive use of that account's session (its normal reader stopped):
+- **The read:** one worker `read_batch`, with `download_media: true` and `max_refused_files: 1`, from the position before the refused photo.
+- **Record:**
+  - the mark and its `error` name;
+  - what the **next** file's `GetFileRequest` and the next history page received, and how long after the refusal;
+  - whether the connection stayed up;
+  - whether the following read continues.
+- **Pass:** on both accounts, the reply is `ok`, the photo's message carries `not_downloaded.error` naming `FLOOD_WAIT_X` or `Timeout`, and the next file downloads.
+- **Failure:** the next file is refused, or the connection drops after the refusal. This reopens step 4's continuation (honour the returned wait before the next request, bounded); its tests and docs change with it. It is recorded as the result, not worked around.
+- **Timing:** the observation needs no code. It can run as soon as the go is given, as a probe with `plan_probe.py`'s stand-in wrapper on the real worker, before step 4 if implementation has not reached it. After implementation it runs as the real read.
 
 No position is moved by the check itself; the caller decides.
 
 ### Output
-A recorded live result in the work folder, with no group or account names.
+Recorded live results for both accounts in the work folder, with no group, account or message identifiers, each compared against the pass and failure results above.
 
 ### Safe in nature
 False. It contacts Telegram with a real account.
