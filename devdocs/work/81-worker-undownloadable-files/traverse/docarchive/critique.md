@@ -31,7 +31,7 @@ devdocs/work/81-worker-undownloadable-files/traverse/_branch.md — inputs also 
 
 1. **The failure is per file.**
    - *What if wrong:* an account- or connection-level fault would make marks drop healthy files wholesale.
-   - *External anchor:* #79's WebSocket run downloaded 77364–77366 from DC 5 on the same connection, and 77367 failed about 2 s later (`C.json`: three `completed: true`, then 14 × 503). The TCP account failed the same photo. **Holds.**
+   - *External anchor:* #79's WebSocket run downloaded three neighbouring photos from DC 5 on the same connection, and the blocking photo failed about 2 s later (the run's report: three `completed: true`, then 14 × 503). The TCP account failed the same photo. **Holds.**
 2. **The strict client's flood memory is inert (K5).**
    - *What if wrong:* if the pre-check fired, the next file within the wait window would raise a *local* `FloodWaitError(request=GetFileRequest)`. SV6's predicate ("an `RPCError` whose innermost request is `upload.GetFileRequest`") would mark it too, cascading marks across healthy files.
    - *External anchor:* `users.py` stores `self._flood_waited_requests[request.CONSTRUCTOR_ID]` where `request` is the already-wrapped `functions.InvokeWithoutUpdatesRequest(r)` (`:59-63`, `:113-114`), and checks `if r.CONSTRUCTOR_ID in self._flood_waited_requests` on the inner `r` (`:47`). **It holds today, but it is a Telethon internal that could flip.** This premise is fragile, and is prosecuted under S0 below.
@@ -109,7 +109,7 @@ devdocs/work/81-worker-undownloadable-files/traverse/_branch.md — inputs also 
 - **Defense.**
   - **It turns silent mass-marking into bounded marking plus a *visible* failure.** The (N+1)th refusal surfaces Telegram's own error, with `wait_seconds` and `request`, so a pacing storm shows up as repeated failures the caller can back off from. A boolean on its own would mark the whole batch silently under pacing (D3, D6).
   - **The integer is the single persistable value future surfaces need** (E-F).
-- **Specific failure case** (multi-axis): several stuck files in one batch. The SEA_Bangkok position held more than one album member. With `N=1`, each read passes one stuck file, so progress continues one file per read, which is acceptable. With `N ≥` the number of stuck files, one read passes them all.
+- **Specific failure case** (multi-axis): several stuck files in one batch. One of the stuck positions held more than one album member. With `N=1`, each read passes one stuck file, so progress continues one file per read, which is acceptable. With `N ≥` the number of stuck files, one read passes them all.
 - **Collision.** The defense wins. The prosecution's cross-read point is real but bounded and visible. The docs must recommend that callers enable it per position after repeated file failures, or keep `N` small.
 - **Position:** viable. **SURVIVE** (caveat: the docs state the pacing trade).
 

@@ -11,15 +11,15 @@ A → Su → W → S → D → I → C → R (always)
 - [x] Decomposition
 - [x] Innovation
 - [x] Critique
-- [ ] Routelister
+- [x] Routelister
 ## Warm Loop
 round: 0/2 | last-anchor: media record rule + identity; producer + strict file error surface; re-validating consumers; version-only-when-used precedents; file/account/connection classification | status: settled
 ## Iteration
 1
 ## Status
-ACTIVE
+COMPLETE
 ## Next Discipline
-Routelister
+—
 ## Relationships
 - CONTINUES FROM: devdocs/work/81-worker-undownloadable-files/triage.md (step T; feature-heavy; traverse called)
 - RELATED: devdocs/work/79-worker-download-transient-errors/ on branch feat/79-worker-download-transient-errors (the experiment that closed #79 and located the failure in the file)
@@ -31,3 +31,5 @@ Routelister
 - 2026-11-30_00-11: Decomposition complete — 8 pieces (P1 format, P2 containers/state, P3 classifier+guard, P4 engine step, P5 exposure, P6 size cap (optional), P7 docs/re-fetch/release order, P8 tests); order P1 contract → P2/P3/P6/P8 parallel → P4 → P5 → P7; 3 hidden couplings captured (opt-in flag ≠ content; prefixes inherit marks → version from content; exception identity at the file boundary); one medium-confidence boundary (F|C — validator interface for envelope-less containers), resolved by ordering. Self-eval 7/7 pass (mild skew). Structural check (manual): coupling map, question tree with criteria, interface map, dependency order, self-evaluation — 5/5. Next: Innovation.
 - 2026-11-30_00-14: Innovation complete — 7/7 mechanisms, 19 candidates tested. ACTIONABLE: L-F (one integer opt-in `0`=off/`N`=mark up to N refused files, next refusal fails as today — carries the guard V1 and V6), C-F (mark's error token = describe_error/_TELEGRAM_NAMES vocabulary), C-G (version-only-when-used for MessageBatch, TelegramPost, PhotoTrailView — settles V3), CM-ADD-2 (no sync/backfill/pool code — V2 deferred), DT-N (re-fetch = one-message read), AR-R2 (doc framing: the mark names the one missing retrieval outcome). DEFERRED: failing-message id (#82), computed marked-ids helper, too_large (later v3-when-used), legacy predicate, refusal ledger. FRONTIER: separate file observation; retrieval sub-object. KILLED: DO-NOTHING/v2-always, any-exception predicate, one-wait-before-mark. Inherited frame audit: not fired. Structural check (manual): seed+mode, 7 mechanisms×3, audit, 5-test table with dispositions, assembly, telemetry — 6/6. Next: Critique.
 - 2026-11-30_00-18: Critique complete — 8 dimensions (4 critical), frame-premise test on 3 premises with quoted anchors; premise 2 (K5 inert flood memory) fragile → CR-1 SURVIVE (mark only a server answer: error.request is the strict client's sent InvokeWithoutUpdatesRequest — fail-safe both ways); premise 3 FAILS for get_message_batch (ordinary client: request_retries=5, flood_sleep_threshold=60, raise_last_call_error=False → stuck file becomes ValueError) → CR-2 SURVIVE (worker-only exposure; RE-TEST of sensemaking A8). SURVIVE: L-F, C-F, C-G (one shared helper), CM-ADD-2, DT-N, AR-R2, assembly A-final (clean). REFINE: S0 (absorbed), E-G (→ maintainer question). KILL confirmed: I-P1 (both), I-P3, CM-REMOVE. 5 maintainer questions, 10-row concern register, test strategy, doc corrections. Signal TERMINATE; telemetry PROCEED. Structural check (manual): dimensions+weights, landscape, per-candidate prosecution/defense/collision/verdict, assembly, coverage map, signal, telemetry — 7/7. Next: Routelister.
+- 2026-11-30_00-21: Routelister complete — root/project-space, fresh; 22 identities (12 core, 5 supporting, 5 peripheral; 8 high-priority), incl. R3 (the maintainer's acceptance of the refined blob-rule text — found missing from critique's question list), 27 pointer bases, 0 not-recovered; routelister.md + _route.md written (stay in root). Structural check (manual): map header, route index, per-route records, sources, excluded, telemetry, _route.md written — 7/7. PROCEED. Next: CONCLUDE.
+- 2026-11-30_00-23: CONCLUDE — question answered (clean survivor A-final). Answer: keep a message whose file Telegram refuses as an in-record mark (exactly one of blob or mark in download mode), batches/posts/views at version 2 only when they hold a mark, opt-in via one integer on the worker's read_batch, marked only on a server-answered refusal of upload.GetFileRequest. finding.md written; 7 discipline outputs archived to docarchive/; routelister.md and _route.md stay in root. Status COMPLETE.
