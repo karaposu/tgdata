@@ -97,7 +97,7 @@ See [the profile contract](../../docs/group_profiles.md).
 
 ### Reading worker (offline)
 
-`python -m tgdata.smoke_tests.test_37_worker` runs 33 test groups for strict framing and
+`python -m tgdata.smoke_tests.test_37_worker` runs 37 test groups for strict framing and
 explicit-account execution on actual Telethon 1.45.0 and SQLite, with sockets
 blocked. It covers four operations, bounded resolution, source ownership, retained
 charges and partial batches, exact IDs, health isolation/capacity, and cleanup
@@ -105,7 +105,10 @@ failure/cancellation without changing the source result. Real SDK decoding tests
 unknown 401/406/403 text and known authentication reasons for all four verbs,
 including delivery-failure and fatal projections. An ordinary-library control
 preserves the original reason. Direct serialization faults, faulty metadata and
-collector-capacity faults are explicitly injected.
+collector-capacity faults are explicitly injected. RPC-error records name the failed
+request (`request`): every shape of the request on the error, unchanged non-RPC records,
+Telethon's real `MTProtoSender` attaching the sent request, and history and
+`delivery_failed` failures through the worker with the request as Telethon sent it.
 
 `python -m tgdata.smoke_tests.test_38_worker_process` runs 25 test groups using
 actual subprocesses and pipes. Its test-only bootstrap replaces the SDK transport,
@@ -669,6 +672,7 @@ See [the heartbeat contract](../../docs/batch_heartbeat.md).
 reads on Telethon 1.45.0. It covers strict boolean/path refusal, trusted directory
 loading/lazy creation, actual sequential photo/video downloads and file hashes,
 partial results, local failures, quota refresh, cancellation and completed-file
-retention after failed replies. CLI subprocesses verify config-to-reader forwarding
+retention after failed replies, and a failed download's record naming
+`upload.GetFileRequest`. CLI subprocesses verify config-to-reader forwarding
 from a different working directory. All accounts, replies and files are synthetic
 or temporary; external sockets are forbidden. Live checks require separate approval.
