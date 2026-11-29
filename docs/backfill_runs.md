@@ -120,6 +120,12 @@ reset. In download mode pass `download_media_to` for both preparation and replay
 replay verifies saved hash/size under that root. Missing/corrupt artifacts refuse
 instead of refetching. Reference mode rejects a download directory argument.
 
+A pending batch can be [message-batch version 2](message_batch_v1.md#version-2--files-not-downloaded)
+when its reader kept a file Telegram refused. It is saved, reloaded and replayed unchanged, and
+replay verifies only the records that have blobs. **Before rolling tgdata back** to 0.1.6 or
+earlier, acknowledge every pending batch that holds a mark: older versions refuse such saved
+state on load.
+
 Retain the complete delivery reference with the destination receipt. A batch hash alone
 is insufficient: another run can produce identical bytes. Acknowledgment advances only
 to the saved pending cursor, never to a supplied new cursor. It does not inspect the

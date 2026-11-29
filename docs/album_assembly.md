@@ -80,6 +80,22 @@ reconciliation or “last value wins” policy. Retrying the original saved batc
 different from fetching overlapping history again, which may produce new records.
 Use separate collections for independent observation policies when appropriate.
 
+**Members whose file was not downloaded.** A worker read with `max_refused_files` can
+keep a member whose file Telegram refused: its media has `blob: null` and a
+`not_downloaded` mark ([message-batch version 2](message_batch_v1.md#version-2--files-not-downloaded)).
+A post holding such a member is `tgdata.telegram-post` **version 2**; every other
+post stays version 1, byte for byte. A mark is an observation like any other, so
+the conflict rule above applies:
+- **Replay is idempotent.** Replaying the saved batch that held the mark re-assembles
+  to the same post and revision.
+- **A different observation is refused.** The same member later observed with its
+  file downloaded, or with a different refusal name from another account or
+  transport, is a conflicting observation.
+
+A re-fetched file is therefore a new observation, for a separate collection or a
+deliberate replacement, never a silent update. Replay saved replies rather than
+re-reading a range (see [the worker's relay rule](worker.md#files-telegram-refuses-max_refused_files)).
+
 `AlbumAssemblyError` is a local format, conflict or resource refusal. It neither
 logs message content nor reports a Telegram health event. It preserves the input
 and prior post values unchanged; no subset of an operation is returned on refusal.
@@ -179,6 +195,7 @@ for post reads. It refuses version1 databases from the rejected, unmerged exampl
 unchanged, including when create=True. There is no automatic migration or reset.
 Retain any such known state and use an explicitly validated import/restore before
 switching that collection. Public MessageBatch v1 and TelegramPost v1 are unchanged.
+The example accepts references-mode batches only, so version-2 marks never reach it.
 
 ```python
 from examples.album_assembly import AlbumReceiver  # repository example

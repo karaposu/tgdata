@@ -102,7 +102,7 @@ uncertain job merely because the new process accepts the same number.
 
 | Operation | Parameters | Result |
 |---|---|---|
-| `read_batch` | `group_id`; optional `after_id` (default `"0"`), `limit` (default 200), paired `start_date`/`end_date`, `download_media` (default `false`) | Unchanged MessageBatch v1; references by default, downloaded file descriptors when enabled |
+| `read_batch` | `group_id`; optional `after_id` (default `"0"`), `limit` (default 200), paired `start_date`/`end_date`, `download_media` (default `false`), `max_refused_files` (default 0; only with `download_media`) | MessageBatch v1; references by default, downloaded file descriptors when enabled; version 2 only when `max_refused_files` kept a refused file |
 | `lookup_group` | `target` | Qualified group details, including invite previews |
 | `check_group_access` | `target` | `readable`, `denied` or `unprobed`; a real history probe costs read allowance |
 | `join_group` | `target` | `joined`, `already_joined`, `requested`, `payment_required` or `interaction_required` |
@@ -163,11 +163,76 @@ are embedded in the reply. Non-downloadable messages retain their normal records
 
 On download failure, `ok` remains false and `partial_result`, when available,
 contains only completely prepared messages before the failure. Its `next_after_id`
-never advances past the failed attachment. Validate the payload using
+never advances past the failed attachment. This holds for every read without
+`max_refused_files`, and for any failure that option does not cover (below).
+Validate the payload using
 `MessageBatch.from_json(json.dumps(frame["data"]))` (or `partial_result`); this
 checks the batch representation, not the files. Verify local file sizes and hashes
 separately when receiving/uploading them. Local filesystem failures are not Telegram
 health events; the existing source, budget and cleanup policies remain in force.
+
+### Files Telegram refuses: `max_refused_files`
+
+Telegram occasionally refuses one particular file on every attempt, while its
+neighbours download normally. Without this option such a file fails every read at
+the same position. With `max_refused_files` set to N (an integer from 0 to `limit`,
+valid only with `"download_media": true`), a read keeps up to N such messages and
+carries on:
+
+```json
+{"version":1,"request_id":1,"account_id":"123456789","operation":"read_batch","params":{"group_id":"@example_group","after_id":"100","limit":20,"download_media":true,"max_refused_files":1}}
+```
+
+- **The mark:** the refused file's record keeps all of its message data and has
+  `"blob": null` and `"not_downloaded": {"reason": "refused", "error": "FLOOD_WAIT_X"}`
+  (or `"Timeout"`, another Telegram name, or `null`). It has no wait seconds, codes,
+  request fields or exception text. A batch holding a mark is
+  [message-batch version 2](message_batch_v1.md#version-2--files-not-downloaded);
+  every other reply is byte-identical to a read without the option.
+- **What marks:** only Telegram's own answer to that file's own download request: a
+  flood wait (`FLOOD_WAIT_X`), Telegram's internal and timeout errors (after
+  Telethon's single timeout retry), and file-reference or location errors. A wait
+  Telethon raises locally, an answer about any other request, the premium
+  download-speed wait, account verdicts, connection and transport errors, local
+  filesystem errors, a size mismatch, the read allowance and cancellation all fail
+  the read exactly as above.
+- **The cap:** the (N+1)th refusal in one read fails it with that refusal's own
+  error, and `partial_result` holds the earlier records, marks included (version 2).
+- **No health event:** a marked file produces no health frame. The mark is its only
+  trace in the reply.
+- **Cost:** each refused 503 file costs about 20 s (Telegram's two timeouts plus
+  Telethon's own sleeps and retry); a refused flood wait costs one request.
+
+**Pacing.** The option trades completeness for progress, and deciding that a file is
+stuck stays with you. A small N bounds how many files one read can set aside. To
+set files aside only where reads have failed repeatedly, enable the option for that
+position only, after several failures naming `upload.GetFileRequest`.
+
+**What a mark does not tell you.** A mark records *that* Telegram refused, not why or
+for how long:
+- an account-wide wait can mark a healthy file;
+- a photo whose file reference went stale during a long read is marked too;
+- a later read usually obtains such a file.
+
+Treat `error` as an opaque bounded name, not a value from a fixed list.
+
+**Fetching a marked file later.** There is no separate re-fetch API. A one-message
+side read obtains it: `after_id` is the marked message's ID minus one, `limit` 1,
+`download_media` true. Check that the returned record has the same ID. Such a read
+is a new observation for your own use. It never moves your durable cursor and never
+replaces the record you already accepted.
+
+**Replay, do not re-read.** Persist each reply before acting on it. After a crash,
+replay the saved reply instead of reading the same range again. A re-read of a
+range that held marks is a new observation that may differ: the file may now
+download, or another account or transport may name a different error.
+[Album assembly](album_assembly.md) and [photo trails](photo_trails.md) refuse a
+member observed differently, so a re-read can be refused on every later attempt.
+
+**Upgrade consumers first.** tgdata 0.1.6 and earlier refuse a version-2 batch with
+`unsupported message-batch schema or version`. Upgrade every consumer that
+validates batches (`MessageBatch.from_json`, album and photo-trail helpers,
+external validators) before any producer passes `max_refused_files`.
 
 Completed files stay on disk after success, partial failure, result-delivery
 failure and worker exit. Your relay owns upload and eventual deletion. A hash may

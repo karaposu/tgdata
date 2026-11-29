@@ -328,7 +328,9 @@ local replay is not a constant-time/no-I/O promise. No background scheduler is i
 nested fields and cross-field checks. Wrong-kind daily/window records, unknown versions,
 duplicate/missing/extra fields, invalid dates/IDs, nonfinite values and contradictory
 pending/cursor/end/control/attempt facts refuse without repair. The old daily engine
-likewise rejects lifecycle records. The backend remains trusted; structural validation
+likewise rejects lifecycle records. A pending batch inside the state is validated as a
+`MessageBatch`, so it may be version 2 when it holds a file mark; tgdata 0.1.6 and
+earlier refuse such state, so acknowledge it before rolling back. The backend remains trusted; structural validation
 cannot authenticate a fabricated event history.
 
 References and requests are immutable. Portable IDs/generations/revisions are canonical
