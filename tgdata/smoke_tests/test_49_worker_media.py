@@ -61,6 +61,8 @@ def configure_media(item):
             future = asyncio.get_running_loop().create_future()
             if r.location.id == getattr(item, 'fail_asset', None):
                 error = getattr(item, 'file_error', errors.FloodWaitError(request=r, capture=30))
+                if getattr(item, 'attach_sent_request', False):
+                    error.request = request  # As Telethon's sender binds it: the wrapped request sent.
                 future.set_exception(error)
             else:
                 data = {ASSET_PHOTO: PHOTO, ASSET_VIDEO: VIDEO}[r.location.id]
@@ -178,6 +180,18 @@ async def test_download_failure_keeps_only_completed_prefix():
         assert len(list(root.iterdir()))==1 and s.budget.status(111).used==2
         assert item.clients[-1]._sender.closed and not s.worker.stopping
         assert all(e['account_id']=='111' for e in events)
+
+
+async def test_download_failure_names_its_request():
+    async with f.Setup() as s:
+        root=enable(s);item=s.items[111];configure_media(item);item.fail_asset=ASSET_VIDEO
+        item.file_error=errors.FloodWaitError(request=None,capture=30);item.attach_sent_request=True
+        value,events=await s.call(**params())
+        assert isinstance(item.file_error.request,functions.InvokeWithoutUpdatesRequest)
+        assert not value['ok'] and value['error']['request']=='upload.GetFileRequest'
+        assert value['error']['wait_seconds']==30 and value['error']['type']=='FloodWaitError'
+        batch=check_files(root,value['partial_result'])
+        assert batch.next_after_id==101 and len(batch.messages)==1 and batch.stop_reason=='interrupted'
 
 
 async def test_local_publication_failure_preserves_prefix_and_health():
