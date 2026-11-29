@@ -8,7 +8,7 @@ import re
 
 from telethon.errors import AuthKeyError, RPCError, UnauthorizedError
 
-from . import health
+from . import health, owned_health
 from .account_operation import AccountIdentityError
 from .connection_engine import AuthRequiredError, ProxyConfigError, _BANNED
 from .group_operations import GroupReferenceError, GroupResponseError, _parse_target
@@ -49,6 +49,9 @@ _IDS = frozenset(('id', 'peer_id', 'user_id', 'account_id', 'expected_account_id
                   'actual_account_id', 'bot_id', 'query_id', 'target', 'group'))
 _DECIMAL = re.compile(r'-?(?:0|[1-9][0-9]*)\Z')
 _NAME = re.compile(r'[A-Za-z_][A-Za-z_0-9]{0,127}\Z')
+# A Telegram request's namespaced name, as owned_health._request_key gives it:
+# 'upload.GetFileRequest', or a bare class name for a top-level function.
+_REQUEST = re.compile(r'(?:[a-z_][a-z_0-9]{0,63}\.)?[A-Za-z_][A-Za-z_0-9]{0,127}\Z')
 
 
 class WorkerError(RuntimeError):
@@ -274,6 +277,11 @@ def describe_error(error):
         seconds = _optional(lambda: error.seconds)
         if type(seconds) is int and 0 <= seconds <= MAX_LONG:
             result['wait_seconds'] = seconds
+        # The innermost request's name only, never its fields: the worker's
+        # client wraps every request (InvokeWithoutUpdatesRequest).
+        request = _optional(lambda: owned_health._request_key(error.request))
+        if type(request) is str and _REQUEST.fullmatch(request):
+            result['request'] = request
     return result
 
 

@@ -14,12 +14,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from collections import defaultdict
 from telethon import errors, functions, types
 from telethon.crypto import AuthKey
 from telethon.extensions import BinaryReader
+from telethon.network.mtprotosender import MTProtoSender
+from telethon.network.requeststate import RequestState
+from telethon.tl.core.rpcresult import RpcResult
+from telethon.tl.tlobject import TLRequest
 from telethon._updates import SessionState
 from tgdata import MessageBatch, ReadBudget, JoinBudget
-from tgdata.connection_engine import AuthRequiredError, ConnectionEngine
+from tgdata.connection_engine import (AuthRequiredError, ConnectionEngine, ProxyConfigError,
+                                      TransportConfigError)
+from tgdata.group_operations import GroupReferenceError
 from tgdata.worker_engine import Worker, WorkerAccount
 from tgdata import worker_protocol as protocol
 from tgdata.smoke_tests import test_32_account_operation as f
@@ -658,6 +665,151 @@ async def test_one_large_health_event_is_counted_as_dropped():
             value, events = await s.call()
         assert not events and value['health_dropped'] == 1
         assert value['error']['wait_seconds'] == 30 and not s.worker.stopping
+
+
+def file_request(file_id=987654321):
+    location = types.InputDocumentFileLocation(file_id, 1, SECRET.encode(), '')
+    return functions.upload.GetFileRequest(location, 0, 1024)
+
+
+def attach_sent_request(item, target, error):
+    """Bind a scripted error to the request object exactly as Telethon sent it
+    (wrapped), as MTProtoSender does. Wire.send would bind the unwrapped one."""
+    sent = []
+    def hook(client, sender):
+        send = sender.send
+        def wrapped(request, ordered=False):
+            inner = request
+            while hasattr(inner, 'query'):
+                inner = inner.query
+            if type(inner).__name__ == target and error.request is None:
+                error.request = request
+                sent.append(request)
+            return send(request, ordered=ordered)
+        sender.send = wrapped
+    item.hook = hook
+    return sent
+
+
+async def test_rpc_error_names_its_request():
+    flood = {'category': 'telegram_error', 'type': 'FloodWaitError', 'name': 'FLOOD_WAIT_X',
+             'code': 420, 'wait_seconds': 7}
+    wrapped = functions.InvokeWithoutUpdatesRequest(file_request())
+    detail = protocol.describe_error(errors.FloodWaitError(request=wrapped, capture=7))
+    assert detail == dict(flood, request='upload.GetFileRequest')
+    assert SECRET not in json.dumps(detail) and '987654321' not in json.dumps(detail)
+    bare = protocol.describe_error(errors.FloodWaitError(request=file_request(), capture=7))
+    assert bare == detail
+    nested = functions.InvokeWithLayerRequest(1, functions.InitConnectionRequest(
+        1, 'device', 'system', 'app', 'en', 'en', 'en',
+        functions.auth.ImportAuthorizationRequest(1, SECRET.encode())))
+    assert protocol.describe_error(errors.FloodWaitError(request=nested, capture=7)) == dict(
+        flood, request='auth.ImportAuthorizationRequest')
+    assert protocol.describe_error(errors.FloodWaitError(request=functions.PingRequest(5), capture=7)) == dict(
+        flood, request='PingRequest')
+    # Not only flood waits: any RPC error with a nameable request.
+    private = protocol.describe_error(errors.ChannelPrivateError(
+        request=functions.InvokeWithoutUpdatesRequest(f.history())))
+    assert private['category'] == 'telegram_error' and private['type'] == 'ChannelPrivateError'
+    assert private['request'] == 'messages.GetHistoryRequest'
+    forbidden = protocol.describe_error(sdk_error(403, SECRET))
+    assert forbidden['request'] == 'users.GetUsersRequest' and SECRET not in json.dumps(forbidden)
+    # The bound checks shape, not origin: a class name is code, never request content.
+    custom = type('X', (TLRequest,), {'__module__': 'custom'})()
+    assert protocol.describe_error(errors.FloodWaitError(request=custom, capture=7))['request'] == 'custom.X'
+    # Omitted, never guessed.
+    loop = functions.InvokeWithoutUpdatesRequest(None)
+    loop.query = loop
+    deep = file_request()
+    for _ in range(9):
+        deep = functions.InvokeWithoutUpdatesRequest(deep)
+    over_long = type('X' * 129, (TLRequest,), {'__module__': 'telethon.tl.functions.upload'})()
+    upper = type('Thing', (TLRequest,), {'__module__': 'Vendor'})()
+    for request in (None, SECRET, loop, deep, over_long, upper):
+        # Bound after construction: Telethon's own message formatting walks .query
+        # unbounded, so constructing an error around the cycle would never return.
+        error = errors.FloodWaitError(request=None, capture=7)
+        error.request = request
+        detail = protocol.describe_error(error)
+        assert detail == flood and SECRET not in json.dumps(detail), type(request)
+    class BadRequestAttribute(errors.FloodWaitError):
+        armed = False  # Telethon's own constructor reads .request to format its message.
+        @property
+        def request(self):
+            if self.armed:
+                raise asyncio.CancelledError(SECRET)
+            return None
+        @request.setter
+        def request(self, value):
+            pass
+    faulty = BadRequestAttribute(request=wrapped, capture=7)
+    faulty.armed = True
+    detail = protocol.describe_error(faulty)
+    assert 'request' not in detail and detail['wait_seconds'] == 7 and SECRET not in json.dumps(detail)
+    assert asyncio.current_task().cancelling() == 0
+
+
+async def test_non_rpc_records_unchanged():
+    try:
+        raise RuntimeError(SECRET) from errors.FloodWaitError(
+            request=functions.InvokeWithoutUpdatesRequest(f.history()), capture=9)
+    except RuntimeError as error:
+        caused = error
+    cases = [
+        (protocol.WorkerError('unknown_account'),
+         {'category': 'worker_error', 'type': 'WorkerError', 'code': 'unknown_account'}),
+        (GroupReferenceError(), {'category': 'group_error', 'type': 'GroupReferenceError'}),
+        (ProxyConfigError(SECRET), {'category': 'configuration_error', 'type': 'ProxyConfigError'}),
+        (TransportConfigError(SECRET), {'category': 'configuration_error', 'type': 'TransportConfigError'}),
+        (ValueError(SECRET), {'category': 'operation_error', 'type': 'ValueError'}),
+        # Only the RPC-error branch names a request, never a wrapper's cause.
+        (caused, {'category': 'operation_error', 'type': 'RuntimeError'}),
+    ]
+    for error, expected in cases:
+        assert protocol.describe_error(error) == expected, error
+    wrapped = ConnectionEngine._auth_required('private-session', sdk_error(401, 'SESSION_REVOKED'), False)
+    detail = protocol.describe_error(wrapped)
+    assert detail['category'] == 'authentication_required' and 'request' not in detail
+
+
+async def test_real_sender_attaches_the_sent_request():
+    # The worker fixtures replace the sender, so observe the one SDK behaviour
+    # the key stands on in Telethon's real class: the error carries the object sent.
+    sender = MTProtoSender(None, loggers=defaultdict(lambda: logging.getLogger('tgdata.smoke')))
+    sent = functions.InvokeWithoutUpdatesRequest(file_request())
+    state = RequestState(sent)
+    state.msg_id = 77
+    sender._pending_state[77] = state
+    await sender._handle_rpc_result(SimpleNamespace(obj=RpcResult(77, None, types.RpcError(420, 'FLOOD_WAIT_7'))))
+    error = state.future.exception()
+    assert isinstance(error, errors.FloodWaitError) and error.seconds == 7 and error.request is sent
+    assert protocol.describe_error(error)['request'] == 'upload.GetFileRequest'
+
+
+async def test_worker_result_names_the_failed_request():
+    async with Setup() as s:
+        error = errors.FloodWaitError(request=None, capture=7)
+        s.items[111].scripts['GetHistoryRequest'] = [error]
+        sent = attach_sent_request(s.items[111], 'GetHistoryRequest', error)
+        value, events = await s.call()
+        assert [type(request) for request in sent] == [functions.InvokeWithoutUpdatesRequest]
+        assert not value['ok'] and value['error'] == {
+            'category': 'telegram_error', 'type': 'FloodWaitError', 'name': 'FLOOD_WAIT_X',
+            'code': 420, 'wait_seconds': 7, 'request': 'messages.GetHistoryRequest'}
+        assert [frame['event']['request'] for frame in events] == ['messages.GetHistoryRequest']
+    original = protocol.encode_frame
+    def fail_terminal(value, **options):
+        if value.get('kind') == 'result' and (value.get('error') or {}).get('category') == 'telegram_error':
+            raise protocol.WorkerError('delivery_failed')
+        return original(value, **options)
+    async with Setup() as s:
+        error = errors.FloodWaitError(request=None, capture=7)
+        s.items[111].scripts['GetHistoryRequest'] = [error]
+        attach_sent_request(s.items[111], 'GetHistoryRequest', error)
+        with patch.object(protocol, 'encode_frame', fail_terminal):
+            result, events = await s.call()
+        assert result['error']['code'] == 'delivery_failed' and result['source_outcome'] == 'raised'
+        assert result['source_error']['request'] == 'messages.GetHistoryRequest'
 
 
 async def main():

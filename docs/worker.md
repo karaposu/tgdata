@@ -207,7 +207,7 @@ A result contains:
   "operation": "read_batch",
   "ok": false,
   "data": null,
-  "error": {"category":"telegram_error","type":"FloodWaitError","code":420,"wait_seconds":7200},
+  "error": {"category":"telegram_error","type":"FloodWaitError","name":"FLOOD_WAIT_X","code":420,"wait_seconds":7200,"request":"messages.GetHistoryRequest"},
   "partial_result": null,
   "health_dropped": 0,
   "worker_stopping": false
@@ -236,6 +236,12 @@ raw exception messages, reprs or tracebacks. Categories include `worker_error`,
 `group_error`, `configuration_error` and `telegram_error`. Local refusal codes
 include `unknown_account`, `unknown_operation`, `stale_request_id`,
 `invalid_parameters`, `join_disabled` and `media_disabled`. Treat unknown categories/types as errors.
+A `telegram_error` also names the Telegram request that failed, in `request`, when it can be
+named. The value is the innermost request's name, namespaced as in health frames
+(`upload.GetFileRequest` for a media download, `messages.GetHistoryRequest`; a top-level request
+has no namespace). Wrapper requests are unwrapped, and only the name is kept, never the request's
+content. The key is absent when the error carries no nameable request, and it appears only on
+`telegram_error`, not on errors that tgdata wraps.
 Authentication errors retain boolean `first_login` and `banned` flags. A `reason`
 appears only for a recognized SDK authentication code, such as `SESSION_REVOKED`
 or `AUTH_KEY_UNREGISTERED`, or an existing banned-account code. Unknown Telegram
