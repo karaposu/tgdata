@@ -57,6 +57,8 @@ import sys
 import tempfile
 import time
 
+import contextvars
+
 import telethon
 from telethon import TelegramClient, errors, functions
 
@@ -72,6 +74,8 @@ WAITS = (errors.FloodWaitError, errors.FloodPremiumWaitError)
 FILES = []                       # one dict per file download, in order
 CURRENT = {'file': None}         # the file being downloaded (downloads are sequential)
 START = time.monotonic()
+HOSTS = []                       # every WebSocket hostname a connection was built for (public Telegram names)
+EXPORTING = contextvars.ContextVar('probe79_exporting', default=False)
 
 
 def now():
@@ -115,6 +119,11 @@ def install(args):
                                              error=type(error).__name__, code=getattr(error, 'code', None),
                                              seconds=round(time.monotonic() - began, 1)))
                 delay, last = 2, error
+            except errors.FileMigrateError as error:
+                record['chunks'].append(dict(t=now(), offset=request.offset, outcome='migrate',
+                                             new_dc=error.new_dc,
+                                             seconds=round(time.monotonic() - began, 1)))
+                raise                           # Telethon switches to that data centre and retries
             except BaseException as error:
                 record['chunks'].append(dict(t=now(), offset=request.offset, outcome='other',
                                              error=type(error).__name__,
@@ -136,7 +145,8 @@ def install(args):
     async def scoped_download(self, message, *a, **k):
         media = getattr(message, 'document', None) or getattr(message, 'photo', None)
         record = dict(message_id=message.id, kind=type(media).__name__ if media else None,
-                      declared_size=getattr(media, 'size', None), started=now(),
+                      declared_size=getattr(media, 'size', None), dc_id=getattr(media, 'dc_id', None),
+                      started=now(),
                       _began=time.monotonic(), chunks=[], completed=False, stopped_by=None)
         FILES.append(record)
         CURRENT['file'] = record
@@ -151,6 +161,32 @@ def install(args):
     cls._call = tolerant_call
     cls.download_media = scoped_download
 
+    try:
+        from tgdata import websocket_transport as wt
+    except ImportError:
+        return
+    plain_host_for = wt.host_for
+
+    def recording_host_for(dc_id):
+        host = plain_host_for(dc_id)
+        exported = EXPORTING.get()
+        if exported and args.media_host_suffix:
+            name, _, domain = host.partition('.')
+            host = name + args.media_host_suffix + '.' + domain
+        HOSTS.append(dict(dc=dc_id, host=host, exported=exported))
+        return host
+    wt.host_for = recording_host_for
+
+    plain_create = TelegramClient._create_exported_sender
+
+    async def scoped_create(self, dc_id):
+        token = EXPORTING.set(True)     # the connection for another data centre is built in here
+        try:
+            return await plain_create(self, dc_id)
+        finally:
+            EXPORTING.reset(token)
+    TelegramClient._create_exported_sender = scoped_create
+
 
 def summary(files):
     out = []
@@ -160,6 +196,8 @@ def summary(files):
         servers = [c for c in chunks if c['outcome'] == 'server']
         per_offset, worst = {}, 0
         for c in chunks:
+            if c['outcome'] == 'migrate':
+                continue
             if c['outcome'] == 'ok':
                 per_offset.pop(c['offset'], None)
             else:
@@ -167,6 +205,7 @@ def summary(files):
                 worst = max(worst, per_offset[c['offset']])
         out.append(dict(
             message_id=f['message_id'], kind=f['kind'], declared_size=f['declared_size'],
+            dc_id=f['dc_id'], served_from_dc=next((c['new_dc'] for c in chunks if c['outcome'] == 'migrate'), None),
             completed=f['completed'], stopped_by=f['stopped_by'], seconds=f.get('seconds'),
             chunks_ok=sum(c['outcome'] == 'ok' for c in chunks),
             waits=len(waits), wait_total=sum(waits), wait_max=max(waits, default=0),
@@ -200,6 +239,9 @@ async def main():
     p.add_argument('--file-seconds', type=int, default=600)
     p.add_argument('--attempt-seconds', type=int, default=180)
     p.add_argument('--run-seconds', type=int, default=900)
+    p.add_argument('--media-host-suffix', default='',
+                   help="diagnostic, WebSocket transport only: e.g. -1 builds other-DC (download) "
+                        "connections to <planet>-1.web.telegram.org; the main connection is unchanged")
     p.add_argument('--keep-files', action='store_true')
     p.add_argument('--exclusive-confirmed', action='store_true')
     args = p.parse_args()
@@ -249,9 +291,11 @@ async def main():
             partial_next_after_id=partial.get('next_after_id'),
             data_next_after_id=(result.get('data') or {}).get('next_after_id'),
             files=summary(FILES), files_written_sizes=written,
+            hosts_dialled=HOSTS,
             total_seconds=now(),
             settings=dict(wait_bound=args.wait_bound, chunk_failures=args.chunk_failures,
-                          file_seconds=args.file_seconds, attempt_seconds=args.attempt_seconds))
+                          file_seconds=args.file_seconds, attempt_seconds=args.attempt_seconds,
+                          media_host_suffix=args.media_host_suffix or None))
         print(json.dumps(report, indent=1))
     finally:
         if not args.keep_files:

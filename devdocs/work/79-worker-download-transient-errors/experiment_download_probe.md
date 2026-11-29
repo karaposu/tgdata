@@ -21,7 +21,11 @@ A prototype tolerance is injected for **file chunks only** (`upload.GetFileReque
 - at most 10 minutes per file;
 - any single attempt pending over 3 minutes counts as a hang.
 
-Everything else is as strict as the worker is today. It prints one JSON report:
+Everything else is as strict as the worker is today.
+
+**Recorded since the first run.** Each file's own data centre (`dc_id`) and the data centre Telegram redirected it to (`served_from_dc`, from `FileMigrateError`, which Telethon handles). On the WebSocket transport, it also records every hostname a connection was built for (`hosts_dialled`). A redirect is shown as a `migrate` event; it is not a failure.
+
+**Diagnostic option (WebSocket transport only):** `--media-host-suffix -1` builds the connections Telethon opens to *another* data centre — the ones file downloads use after a redirect — to `<planet>-1.web.telegram.org` instead of `<planet>.web.telegram.org`. The main connection is unchanged. It tests whether those download hostnames serve files that the plain ones do not. It prints one JSON report:
 - per file: message id, kind, declared size, completed or not, why it stopped, waits, server errors, the worst run of failures on one chunk, and every non-ok chunk event with its duration;
 - the worker's result (`ok`, the sanitised `error`, `next_after_id`).
 
