@@ -5,6 +5,8 @@ effort: unknown
 
 # Plan — issue #73: the `request` key on worker RPC-error records
 
+**Critic folded:** 2026-11-29 — 2 mitigations (3 steps changed: 2, 3, 4; 0 added; safe-in-nature unchanged). Revision 2.
+
 ## What is the task
 
 When a worker job fails with a Telegram RPC error, its failure record
@@ -68,7 +70,7 @@ Step 4 documents the key. Step 5 runs the suites.
 | Step | Description | Expected Output |
 |------|-------------|-----------------|
 | 1 | Add `request` to `describe_error()`'s RPC-error branch, with its own bound | `worker_protocol.py`: `_REQUEST` and 3 lines in the branch |
-| 2 | Unit tests: every shape of `error.request`; non-RPC records unchanged | 2 new test groups in `test_37_worker.py` |
+| 2 | Unit tests: every shape of `error.request`; non-RPC records unchanged; Telethon's real sender attaching the request | 3 new test groups in `test_37_worker.py` |
 | 3 | Through the real worker: a history flood wait, its `delivery_failed` projection, and a media-download flood wait | 1 new test group in `test_37_worker.py`, 1 in `test_49_worker_media.py`, an opt-in fixture flag |
 | 4 | Docs: `docs/worker.md` and the smoke-test README entries | the key, its form and when it is omitted, documented |
 | 5 | Verify: worker suites, then the full offline suite | all green, results recorded |
@@ -153,10 +155,15 @@ location carries `file_reference=SECRET.encode()` and a distinctive id, so leaks
   - a non-request object (a string carrying `SECRET`);
   - a self-referencing envelope;
   - nine nested envelopes;
-  - a `TLRequest` subclass defined in the test module, whose name
-    (`tgdata.smoke_tests…`) fails `_REQUEST`.
+  - over-bound names, built with `type()` and an explicit `__module__` so the outcome does not
+    depend on how the suite is launched: a 129-character class name under
+    `'telethon.tl.functions.upload'`, and a class under an uppercase module (`'Vendor'`).
+    [folded: Risk 1, robust]
 
   Each gives the record with no `request` key and no `SECRET`.
+- **The contract, stated:** a request class in a single-segment module (`__module__ = 'custom'`)
+  is named `custom.X`. The bound checks shape, not origin, and a class name is code-defined
+  text, never request content. [folded: Risk 1, robust]
 
 **`test_non_rpc_records_unchanged`** — exact dicts, so these keep their pre-#73 bytes:
 - `WorkerError('unknown_account')`;
@@ -167,16 +174,33 @@ location carries `file_reference=SECRET.encode()` and a distinctive id, so leaks
   no `request`, because only the RPC-error branch names one;
 - an `AuthRequiredError` wrapping an SDK error: no `request`.
 
+**`test_real_sender_attaches_the_sent_request`** — the one Telethon behaviour the key stands on,
+observed in Telethon's real class, because the worker fixtures replace the sender:
+1. Build a pending `telethon.network.requeststate.RequestState` for
+   `InvokeWithoutUpdatesRequest(upload.GetFileRequest(...))`, with `msg_id` set and registered in
+   a real `MTProtoSender`'s `_pending_state`.
+2. Feed `_handle_rpc_result` an `RpcResult(msg_id, None, RpcError(420, 'FLOOD_WAIT_7'))`.
+3. Assert that `state.future.exception()` is a `FloodWaitError` with `seconds == 7`, that its
+   `.request` is the sent object, and that `protocol.describe_error()` of it names
+   `upload.GetFileRequest`.
+
+No network. A Telethon upgrade that changed how errors carry their request fails this named test
+instead of silently emptying the key. It also covers owned health's naming, which stands on the
+same behaviour. [folded: Risk 2, robust]
+
 ### Output
 
-Criteria 1–6 checked offline, including the metadata-fault and leak cases.
+Criteria 1–6 checked offline, including the metadata-fault and leak cases, and the premise under
+criterion 7 checked in Telethon's real sender.
 
 ### Safe in nature
 True — tests only.
 
 ### Peripheral concepts
 the SECRET leak convention, the metadata-fault pattern (`test_authentication_metadata_faults_are_omitted`),
-real SDK decoding (`sdk_error`), Telethon TL request construction
+real SDK decoding (`sdk_error`), Telethon TL request construction, `__module__` under `python -m`
+(`'__main__'`), Telethon's `MTProtoSender` / `RequestState` / `RpcResult` (real classes, driven
+offline) [folded: Risk 1, robust; Risk 2, robust]
 
 ### Hardness Lvl
 2
@@ -188,7 +212,10 @@ real SDK decoding (`sdk_error`), Telethon TL request construction
 ### Proposed changes
 
 The request on the error must be the object Telethon actually sent — as `mtprotosender` does
-(`rpc_message_to_error(rpc_error, state.request)`) — not a wrapper built by the test.
+(`rpc_message_to_error(rpc_error, state.request)`) — not a wrapper built by the test. The hook
+supplies that attaching step, because the fixture replaces the sender. Step 2's
+`test_real_sender_attaches_the_sent_request` observes it in Telethon's real class, so the two
+together cover the chain. [folded: Risk 2, robust]
 
 **In `test_37_worker.py`, `test_worker_result_names_the_failed_request`:**
 - **The hook:** a helper installs an item hook (`item.hook(client, sender)`, the existing
@@ -251,8 +278,9 @@ the fixture sender (`test_32_account_operation.Wire.send` unwraps before scripti
     in health frames (`upload.GetFileRequest`, `messages.GetHistoryRequest`; a top-level request
     has no namespace). Wrapper requests are unwrapped, and only the name is kept, never the
     request's content. The key is absent when the error carries no nameable request."
-- **`tgdata/smoke_tests/README.md`:** the test_37 entry's group count goes from 33 to 36, with
-  one sentence naming request-name projection. The test_49 entry gets one clause on the
+- **`tgdata/smoke_tests/README.md`:** the test_37 entry's group count goes from 33 to 37 (three
+  groups from step 2, one from step 3), with one sentence naming request-name projection and the
+  real-sender check. [folded: Risk 2, robust] The test_49 entry gets one clause on the
   request-named download failure.
 
 ### Output
