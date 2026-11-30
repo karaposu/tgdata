@@ -911,6 +911,9 @@ operation/type and preserves the original error or cancellation; storage that
 refuses cleanup may leave a private temporary file. The exact schema, limits,
 interruption rules
 and delivery protocol are in [Message batch v1](docs/message_batch_v1.md).
+A worker read can opt in to keeping a message whose file Telegram refuses, as a
+marked record; only such a batch is written as
+[version 2](docs/message_batch_v1.md#version-2--files-not-downloaded).
 
 ### Albums across message batches
 
