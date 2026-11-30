@@ -74,7 +74,7 @@ from .utils import (
 # Progress tracking
 from .progress import ProgressTracker
 
-__version__ = "0.1.6"
+__version__ = "0.1.8"
 
 __all__ = [
     # Explicit account onboarding
