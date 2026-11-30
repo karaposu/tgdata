@@ -12,7 +12,9 @@ See [Fixed historical windows](fixed_windows.md) for accepted inputs and efficie
 initial positioning. The query dates are not fields in the batch v1 wire format.
 
 The implementation and offline suite target **Telethon 1.45.0**. The wire
-version is independent of the tgdata package version.
+version is independent of the tgdata package version. Everything below describes
+version 1. [Version 2](#version-2--files-not-downloaded) differs only by one optional
+media key, written when a worker read keeps a file Telegram refused.
 
 ## Reading and saving
 
@@ -209,6 +211,8 @@ Once the canonical chat is resolved, an ordinary preparation failure is
 re-raised as the **same exception object**, with `error.partial_result` set to
 a `MessageBatch` for the completed prefix. Its reason is `interrupted`, and
 its cursor does not pass the failed record or an unfinished requested file.
+The one case where the cursor passes a record whose file was not obtained is a
+version-2 file mark, which is complete data, not a failure (below).
 Before source resolution, no batch is fabricated. `BatchFormatError` and
 `BatchStorageError` represent local failures; ordinary filesystem errors,
 Telegram errors and `ReadBudgetExceeded` retain their classes and existing
@@ -266,3 +270,45 @@ The offline suite exercises the actual 1.45.0 SDK with scripted transport and
 real local files. Its receiver stand-in demonstrates the ordering above; it
 does not verify a deployed receiver, live Telegram selection or a deployment
 filesystem.
+
+## Version 2 — files not downloaded
+
+Version 2 exists for one case. A worker `read_batch` with `max_refused_files`
+(see [the worker](worker.md#files-telegram-refuses-max_refused_files)) keeps a message
+whose file Telegram itself refused, and carries on. That record's media keeps every
+version-1 field, `blob` is `null`, and one more key is present:
+
+```json
+"not_downloaded": {"reason": "refused", "error": "FLOOD_WAIT_X"}
+```
+
+| Key | Type and meaning |
+|---|---|
+| `reason` | Literal `"refused"`: Telegram answered this file's own download request with a refusal. Further reasons would come with a further version. |
+| `error` | Telegram's bounded error name (`FLOOD_WAIT_X`, `Timeout`, …) or `null` when Telegram gave no named error. It matches `[A-Za-z_][A-Za-z_0-9]{0,127}`. Treat it as opaque. It never holds wait seconds, codes, request fields or exception text. |
+
+The rules:
+
+- **One accounting per file.** In `download` mode a downloadable attachment has
+  **exactly one** of a blob or `not_downloaded`. Both, neither, a mark in
+  `references` mode, and a mark on non-downloadable media are invalid.
+- **Version only when used.** `version` is `2` exactly when at least one record
+  holds a mark, and `1` otherwise. A version-2 batch without a mark and a
+  version-1 batch with one are both invalid. The version is part of the payload,
+  so a marked batch has its own `batch_id`. A batch without a mark keeps its exact
+  version-1 bytes and ID.
+- **The cursor passes a mark.** A marked record is complete data: `next_after_id`
+  may pass it, and a `limit` or `end` batch may hold it. An `interrupted` prefix
+  that holds marks is also version 2.
+- **Containers follow the batch.** An album post holding a marked member is
+  `tgdata.telegram-post` version 2. A photo-trail view embedding such a post is
+  version 2. A marked photo still counts as a photo.
+- **Old readers refuse it clearly.** tgdata 0.1.6 and earlier, and any validator
+  that accepts only version 1, refuse it with "unsupported message-batch schema or
+  version". Upgrade consumers before producers start writing version 2.
+
+`MessageBatch.version` returns the batch's version. Sync and backfill state
+persist and replay a version-2 pending batch unchanged; replay verifies only the
+files that have blobs. Before rolling tgdata back to 0.1.6 or earlier,
+acknowledge any pending batch that holds a mark, or the rolled-back reader will
+refuse the saved state.

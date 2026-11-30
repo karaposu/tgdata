@@ -5,14 +5,15 @@ from datetime import datetime, timezone
 import operator
 import os
 
-from telethon import utils as tl_utils
-from telethon.tl import types
+from telethon import errors as tl_errors, utils as tl_utils
+from telethon.tl import functions, types
 
+from . import health
 from .batch_files import download_blob, prepare_directory
 from .batch_heartbeat import heartbeat_scope
 from .message_batch import (
     BatchFormatError, MessageBatch, MAX_BATCH_MESSAGES, MAX_MESSAGE_ID, MAX_LONG,
-    MIN_LONG, _identifier, _validate_record,
+    MIN_LONG, _ERROR_NAME, _MARK, _identifier, _validate_record,
 )
 from .message_engine import GroupAccessError, MessageEngine
 from .history_window import _HistoryWindow, _utc
@@ -28,6 +29,36 @@ def _integer(value, name, minimum, maximum):
         return number
     except (TypeError, ValueError, OverflowError):
         raise BatchFormatError('{} must be an integer from {} to {}'.format(name, minimum, maximum)) from None
+
+
+# Telegram's own answers that refuse one file's download. Every class here is a
+# server answer with no account verdict in health's table. FloodPremiumWaitError
+# and the other FloodErrors are not FloodWaitErrors, so they are excluded.
+# ServerError and TimedOutError include their subclasses, as Telethon's _call does.
+_REFUSED = (tl_errors.FloodWaitError, tl_errors.ServerError, tl_errors.TimedOutError,
+            tl_errors.FileReferenceExpiredError, tl_errors.FileReferenceInvalidError,
+            tl_errors.FileReferenceEmptyError, tl_errors.FilerefUpgradeNeededError,
+            tl_errors.LocationInvalidError, tl_errors.FileIdInvalidError)
+
+
+def _file_refusal(error):
+    """A file mark when Telegram itself refused this file's own request, else None.
+
+    The strict owned client sends every request wrapped in
+    InvokeWithoutUpdatesRequest, and Telethon's sender attaches the object it sent
+    to Telegram's answer. A wait Telethon raises locally carries the bare request,
+    and an error on any other request names that request, so neither marks.
+    The mark keeps Telegram's bounded name only: no seconds, code or text.
+    """
+    if not isinstance(error, _REFUSED):
+        return None
+    request = getattr(error, 'request', None)
+    if (type(request) is not functions.InvokeWithoutUpdatesRequest
+            or type(getattr(request, 'query', None)) is not functions.upload.GetFileRequest):
+        return None
+    name = health._TELEGRAM_NAMES.get(type(error))
+    return {'reason': 'refused',
+            'error': name if type(name) is str and _ERROR_NAME.fullmatch(name) else None}
 
 
 def _group_argument(value):
@@ -152,18 +183,32 @@ class BatchEngine:
         self._retain_cancelled_prefix = _retain_cancelled_prefix
 
     async def fetch_batch(self, group_id, *, after_id=0, limit=200, download_media_to=None,
-                          start_date=None, end_date=None, heartbeat=None, _capture=None):
+                          start_date=None, end_date=None, heartbeat=None, max_refused_files=0,
+                          _capture=None):
+        """Read one bounded batch; see TgData.get_message_batch for the contract.
+
+        max_refused_files (default 0: today's behaviour) lets a download-mode read
+        keep up to that many records whose file Telegram itself refused, each with
+        a file mark instead of a blob, and carry on. The next refusal re-raises
+        Telegram's original error with the completed prefix in partial_result.
+        Only the worker passes it, on its strict owned client (receive_updates=False),
+        whose errors carry the wrapped request it sent. TgData's ordinary client
+        retries and replaces Telegram's error, so its refusals never mark.
+        """
         with heartbeat_scope(heartbeat) as beat:
             return await self._fetch_batch(group_id, after_id=after_id, limit=limit,
                 download_media_to=download_media_to, start_date=start_date,
-                end_date=end_date, _capture=_capture, _beat=beat)
+                end_date=end_date, max_refused_files=max_refused_files,
+                _capture=_capture, _beat=beat)
 
     async def _fetch_batch(self, group_id, *, after_id=0, limit=200, download_media_to=None,
-                           start_date=None, end_date=None, _capture=None, _beat=None):
+                           start_date=None, end_date=None, max_refused_files=0,
+                           _capture=None, _beat=None):
         beat = _beat if _beat is not None else lambda phase: None
         group_id = _group_argument(group_id)
         after_id = _integer(after_id, 'after_id', 0, MAX_MESSAGE_ID)
         limit = _integer(limit, 'limit', 1, MAX_BATCH_MESSAGES)
+        max_refused_files = _integer(max_refused_files, 'max_refused_files', 0, MAX_BATCH_MESSAGES)
         window = _HistoryWindow.from_dates(start_date, end_date)
         media_directory = None
         if download_media_to is not None:
@@ -171,8 +216,11 @@ class BatchEngine:
                 raise BatchFormatError('download_media_to must be an explicit directory path')
             media_directory = prepare_directory(download_media_to)
         mode = 'download' if media_directory is not None else 'references'
+        if max_refused_files and media_directory is None:
+            raise BatchFormatError('max_refused_files requires download_media_to')
         chat_id = None
         records = []
+        refused = 0
         scan_id = after_id
         try:
             beat("connect")
@@ -227,13 +275,25 @@ class BatchEngine:
                         record = _record(message, client)
                         _validate_record(record, 'references')
                         media = record['media']
+                        marked = False
                         if media_directory is not None and media is not None and media['downloadable']:
                             async def writer(output):
                                 options = {} if _beat is None else {"progress_callback": lambda current, total: beat("media")}
                                 return await client.download_media(message, file=output, **options)
 
-                            media['blob'] = await download_blob(media_directory, writer, expected_size=media['size'])
-                        _validate_record(record, mode)
+                            try:
+                                media['blob'] = await download_blob(media_directory, writer, expected_size=media['size'])
+                            except Exception as error:
+                                # Only Telegram's own refusal of this file, within the
+                                # caller's cap, is kept; anything else ends the read
+                                # with the same object, as before.
+                                mark = _file_refusal(error) if refused < max_refused_files else None
+                                if mark is None:
+                                    raise
+                                media[_MARK] = mark
+                                refused += 1
+                                marked = True
+                        _validate_record(record, mode, marks=marked)
                         records.append(record)
                         beat("messages")
                     if end_reached or scanned < remaining or scan_id == MAX_MESSAGE_ID:
