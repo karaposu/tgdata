@@ -102,6 +102,10 @@ message IDs, no IPs.
   must fit the relay's time limit for a read. The alternative is to keep
   `partial_result`'s records and continue from its `next_after_id`, which moves past
   every marked file.
+- **Keep N no larger than that.** The read does not pause after a mark. If a flood wait
+  ever covers the whole account rather than one file, each further mark is one more
+  request sent while Telegram's wait is in force. N is the only limit on how many there
+  are.
 - **Upgrade consumers first.** Everything that validates batches
   (`MessageBatch.from_json`, the album and photo-trail helpers, any external
   validator) must run 0.1.8 before the first production read passes the option.
