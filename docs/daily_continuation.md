@@ -177,6 +177,12 @@ Tgdata never downgrades it to references or downloads replacement observations.
 Reference-only enrollment rejects a media directory; changing modes requires a
 separate collection.
 
+A pending batch can be [message-batch version 2](message_batch_v1.md#version-2--files-not-downloaded)
+when its reader kept a file Telegram refused. It is saved, reloaded and replayed unchanged, and
+replay verifies only the records that have blobs. **Before rolling tgdata back** to 0.1.6 or
+earlier, acknowledge every pending batch that holds a mark: older versions refuse such saved
+state on load.
+
 For a sequential machine move, make the same progress state and pending blobs
 available on the new machine; the local directory name may differ. Acknowledge
 only after the destination has accepted both manifest and requested blobs. No

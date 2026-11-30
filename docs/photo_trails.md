@@ -208,11 +208,11 @@ The format contains exactly these fields:
 | Field | Meaning |
 |---|---|
 | `schema` | `"tgdata.photo-trail-view"` |
-| `version` | Integer `1` |
+| `version` | Integer `1`, or `2` exactly when an embedded original post is version 2 (it holds a member whose file was not downloaded) |
 | `algorithm` | `"same-user-photo-trail/v1"` |
 | `status` | `"provisional"` |
 | `policy` | The four validated policy fields |
-| `posts` | Unique canonical ordered original TelegramPost v1 documents |
+| `posts` | Unique canonical ordered original TelegramPost documents (version 1, or 2 when holding a file mark) |
 | `groups` | Objects with `anchor_post_id` and ordered `post_ids`, beginning with the anchor |
 | `folded_posts` | Number of original nonanchor posts attached |
 | `folded_photos` | Number of their original photo messages |
@@ -224,6 +224,14 @@ keys, compact separators, UTF-8 text and no nonfinite values. Loaders reject
 unknown/missing fields, duplicate JSON keys, invalid nested originals, conflicting
 identities, bad order/types/counts/hash and unsupported schemas/algorithms. They
 recompute the relation: rehashing a forged association does not make it valid.
+A view whose version does not match its embedded posts is refused.
+
+A member kept with a `not_downloaded` mark
+([message-batch version 2](message_batch_v1.md#version-2--files-not-downloaded)) still
+counts as a photo: following and folding use the attachment's kind, not its file.
+Re-observations follow [album assembly's conflict rule](album_assembly.md): replaying
+saved originals is idempotent, but a member later observed with its file is a
+different observation.
 
 `view.posts` is a tuple of immutable original posts. `view.groups` is a tuple of
 post-ID tuples. `view.policy` is frozen; `revision`, `status`, `folded_posts` and
