@@ -59,7 +59,7 @@ The maintainer's decisions (rule refinement, no re-fetch API, worker-only scope,
 - **What must happen:** the maintainer's explicit go for the live check on **each** affected account, with that account's normal reader stopped for exclusive use of the session. [folded: Risk 1, robust] Per account, the check is two side reads that are not saved into the relay's store: the refused photo's post with `max_refused_files=1`, then one message after it.
   - **Who:** the maintainer, and the session operating each account.
   - **Blocks:** step 10. If the go comes before step 4 has been implemented, step 10's observation runs first, as a no-code probe.
-  - **Status:** OPEN.
+  - **Status:** MOVED, 2026-11-30, by the maintainer's decision. Release 0.1.8 first; the consuming repository, where the accounts are, then runs step 10 from `live_check_brief.md` and reports on #81. The check no longer gates the PR or the release. A FAIL opens a follow-up (step 4's continuation), not a revert.
 
 **Not part of this plan's PR:** the release. Version 0.1.8 is the repository's separate release step after merge, following the 0.1.6 pattern (`c3a279e`): `__version__` plus the four exact-version assertions in test_42, test_43, test_45 and test_46, on a `release/0.1.8` branch. Its release notes carry the consumer-first order and the rollback rule; step 9 drafts that text.
 
@@ -478,10 +478,12 @@ CONTRIBUTING step 6 (merge-check) inputs
 
 ## Step 10 — Live check (gated), on each affected account
 
+**Moved after the release (maintainer, 2026-11-30):** this step runs in the consuming repository after 0.1.8 is released, from `live_check_brief.md`, which states this step's reads, records, and pass and failure results for that session.
+
 ### Proposed changes
 [folded: Risk 1, robust] A defined experiment, run once on **each** affected account: the `FLOOD_WAIT_X` account over TCP, and the 503 `Timeout` account over the proxied WebSocket transport. Each run has the maintainer's go and exclusive use of that account's session (its normal reader stopped):
 - **The read:** one worker `read_batch`, with `download_media: true` and `max_refused_files: 1`, as a side read of the post that holds the refused photo. `after_id` is one less than the post's first message ID, and `limit` covers every message of the post. When the photo is one member of an album, the members after it are the next files, requested right after the refusal. The read takes its range from `after_id`, not from the relay's durable position, so it runs the same whether or not the relay has already moved past the post.
-- **The follow-up read:** right after it, a second side read starting after the post (`after_id` is the post's last message ID, `limit` 1). Its history request is the next history page after the refusal. [2026-11-30: the stuck file can be an album member, and a relay may already have moved past it.]
+- **The follow-up read:** right after it, a second side read starting after the post (`after_id` is the post's last message ID, `limit` 1, no download). Its history request is the next history page after the refusal. [2026-11-30: the stuck file can be an album member, and a relay may already have moved past it.]
 - **Neither reply is kept:** both are recorded for this check only. They are not saved into the relay's store, so the relay's own later read of that range stays its first observation.
 - **Record:**
   - the mark and its `error` name;
