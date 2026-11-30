@@ -48,6 +48,12 @@ otherwise the older version refuses the saved state.
 
 ## Relay guidance
 
+A relay that keeps a failed read's `partial_result` moves past every marked file. A
+relay that discards failed reads must set `max_refused_files` to at least the number
+of refused files one read can meet; one more fails the read and discards its marks.
+Each refused 503 file adds about 20 s, so that many must fit the relay's own time
+limit for a read.
+
 Persist each reply and replay it after a crash, rather than re-reading the range. A
 re-read of a range that held marks is a new observation, and album and photo-trail
 assembly refuse a member observed differently. A marked file can be fetched later with

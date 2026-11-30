@@ -56,7 +56,7 @@ The maintainer's decisions (rule refinement, no re-fetch API, worker-only scope,
 
 ### Execution Blockers
 
-- **What must happen:** the maintainer's explicit go for the live check on **each** affected account (one worker read with `max_refused_files=1` per account), with that account's normal reader stopped for exclusive use of the session. [folded: Risk 1, robust]
+- **What must happen:** the maintainer's explicit go for the live check on **each** affected account, with that account's normal reader stopped for exclusive use of the session. [folded: Risk 1, robust] Per account, the check is two side reads that are not saved into the relay's store: the refused photo's post with `max_refused_files=1`, then one message after it.
   - **Who:** the maintainer, and the session operating each account.
   - **Blocks:** step 10. If the go comes before step 4 has been implemented, step 10's observation runs first, as a no-code probe.
   - **Status:** OPEN.
@@ -480,17 +480,20 @@ CONTRIBUTING step 6 (merge-check) inputs
 
 ### Proposed changes
 [folded: Risk 1, robust] A defined experiment, run once on **each** affected account: the `FLOOD_WAIT_X` account over TCP, and the 503 `Timeout` account over the proxied WebSocket transport. Each run has the maintainer's go and exclusive use of that account's session (its normal reader stopped):
-- **The read:** one worker `read_batch`, with `download_media: true` and `max_refused_files: 1`, from the position before the refused photo.
+- **The read:** one worker `read_batch`, with `download_media: true` and `max_refused_files: 1`, as a side read of the post that holds the refused photo. `after_id` is one less than the post's first message ID, and `limit` covers every message of the post. When the photo is one member of an album, the members after it are the next files, requested right after the refusal. The read takes its range from `after_id`, not from the relay's durable position, so it runs the same whether or not the relay has already moved past the post.
+- **The follow-up read:** right after it, a second side read starting after the post (`after_id` is the post's last message ID, `limit` 1). Its history request is the next history page after the refusal. [2026-11-30: the stuck file can be an album member, and a relay may already have moved past it.]
+- **Neither reply is kept:** both are recorded for this check only. They are not saved into the relay's store, so the relay's own later read of that range stays its first observation.
 - **Record:**
   - the mark and its `error` name;
-  - what the **next** file's `GetFileRequest` and the next history page received, and how long after the refusal;
+  - what the **next** file's `GetFileRequest` received, and how long after the refusal;
+  - what the follow-up read's history request received;
   - whether the connection stayed up;
-  - whether the following read continues.
-- **Pass:** on both accounts, the reply is `ok`, the photo's message carries `not_downloaded.error` naming `FLOOD_WAIT_X` or `Timeout`, and the next file downloads.
-- **Failure:** the next file is refused, or the connection drops after the refusal. This reopens step 4's continuation (honour the returned wait before the next request, bounded); its tests and docs change with it. It is recorded as the result, not worked around.
+  - the first read's total time, against the relay's own time limit (a refused 503 costs about 20 s).
+- **Pass:** on both accounts, the reply is `ok`, the photo's message carries `not_downloaded.error` naming `FLOOD_WAIT_X` or `Timeout`, the next file downloads, and the follow-up read is answered.
+- **Failure:** the next file is refused, the follow-up read's history request is refused, or the connection drops after the refusal. This reopens step 4's continuation (honour the returned wait before the next request, bounded); its tests and docs change with it. It is recorded as the result, not worked around.
 - **Timing:** the observation needs no code. It can run as soon as the go is given, as a probe with `plan_probe.py`'s stand-in wrapper on the real worker, before step 4 if implementation has not reached it. After implementation it runs as the real read.
 
-No position is moved by the check itself; the caller decides.
+The check moves no position and does not depend on one. Whether to move a position stays the caller's decision.
 
 ### Output
 Recorded live results for both accounts in the work folder, with no group, account or message identifiers, each compared against the pass and failure results above.

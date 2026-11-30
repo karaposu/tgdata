@@ -208,6 +208,15 @@ stuck stays with you. A small N bounds how many files one read can set aside. To
 set files aside only where reads have failed repeatedly, enable the option for that
 position only, after several failures naming `upload.GetFileRequest`.
 
+**Choosing N if you discard failed reads.** Past the cap, the read fails and its
+marks exist only in `partial_result`. A relay that keeps `partial_result`'s records
+and continues from its `next_after_id` moves past every marked file. A relay that
+discards a failed read must choose N at least as large as the number of refused
+files one read of `limit` messages can meet. One refusal more fails the read, the
+marks are discarded with it, and the next read from the same position fails the same
+way. Each refused 503 file adds about 20 s to the read, so N of them must also fit
+your own time limit for a read; the worker sets none.
+
 **What a mark does not tell you.** A mark records *that* Telegram refused, not why or
 for how long:
 - an account-wide wait can mark a healthy file;
