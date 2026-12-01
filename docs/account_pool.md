@@ -120,7 +120,11 @@ denials, budget and optional `min_warmup_days`. That minimum defaults to zero; t
 ledger's reduced warm-up caps still apply. No finish date is inferred from its curve.
 
 Defaults permit another transport probe after 30 seconds and a denied/unresolved
-group probe after 300 seconds. Configure `transient_retry_seconds` and
+group probe after 300 seconds. An account whose proxy refused, was unreachable or did
+not answer (`ProxyRefusedError`) is recorded with the attempt outcome `proxy`. It is
+held back for the same `transient_retry_seconds`, and the next eligible account is
+tried. Pool status lists such an account as `waiting`, with `error_type`
+`ProxyRefusedError`. Configure `transient_retry_seconds` and
 `access_retry_seconds` to change those policies. Telegram waits are preserved and
 conservatively block that account's pool source operations. Ban/logout/restriction
 or identity repair requires deliberate rechecking. Group denial affects only that group.
