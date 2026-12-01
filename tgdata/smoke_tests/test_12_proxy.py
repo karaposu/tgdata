@@ -30,7 +30,7 @@ import tempfile
 import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from tgdata import TgData, ProxyConfigError, AuthRequiredError
+from tgdata import TgData, ProxyConfigError, ProxyRefusedError, AuthRequiredError
 from tgdata.connection_engine import ConnectionEngine, parse_proxy_url, _proxy_library_available
 
 CONFIG = sys.argv[1] if len(sys.argv) > 1 else "config.ini"
@@ -261,6 +261,8 @@ async def test_dead_proxy():
             async with eng.ephemeral_client():
                 raise AssertionError("connected although the proxy is down — a direct fallback happened")
         except ConnectionError as e:
+            # #87: the cause is named, and it is still a ConnectionError
+            assert isinstance(e, ProxyRefusedError) and e.proxy_failure == 'unreachable', repr(e)
             print(f"✓ Connection refused through the dead proxy after {time.time() - start:.0f}s: {e}")
         return True
     except Exception as e:
@@ -279,8 +281,10 @@ async def test_refusing_proxy():
         try:
             async with eng.ephemeral_client():
                 raise AssertionError("connected although the proxy refused — a direct fallback happened")
-        except ConnectionError:
-            pass
+        except ConnectionError as e:
+            # #87: the proxy's answer (SOCKS5 reply 5) is reported, still as a ConnectionError
+            assert isinstance(e, ProxyRefusedError), repr(e)
+            assert (e.proxy_type, e.proxy_failure, e.proxy_status) == ('socks5', 'refused', 5), vars(e)
         assert relay.destinations, "the proxy was never asked for a tunnel"
         host, port = relay.destinations[0]
         print(f"✓ The proxy was asked for {host}:{port} ({len(relay.destinations)} attempts), "
