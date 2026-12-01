@@ -17,14 +17,15 @@ never affect an account that does not.
 
 Relies on Telethon 1.45.0 internals (Connection.__init__/_connect/_proxy_connect,
 ObfuscatedConnection._init_conn); test_50's canary checks them after any
-Telethon upgrade.
+Telethon upgrade. Its proxy handshake is recorded by _ProxyAnswer, so a
+refusal is reported as ProxyRefusedError (issue #87; test_52's canary).
 """
 
 import ssl as ssl_module
 
 from telethon.network.connection.tcpobfuscated import ConnectionTcpObfuscated
 
-from .connection_engine import TransportConfigError
+from .connection_engine import TransportConfigError, _ProxyAnswer
 from .ws_stream import open_websocket
 
 # DC number -> WebSocket host. The same map an independent client uses
@@ -46,7 +47,7 @@ def host_for(dc_id) -> str:
     return f"{name}.{DOMAIN}"
 
 
-class ConnectionWebSocket(ConnectionTcpObfuscated):
+class ConnectionWebSocket(_ProxyAnswer, ConnectionTcpObfuscated):
     """Telethon's obfuscated transport, carried over wss://<planet>.web.telegram.org/apiws.
 
     Telethon logs every connection as "Connecting to <host>:443/WebSocket..." —

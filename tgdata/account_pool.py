@@ -17,6 +17,7 @@ import telethon
 from telethon import errors as rpc_errors
 
 from .batch_heartbeat import heartbeat_kwargs
+from .connection_engine import ProxyRefusedError
 
 from . import health
 from .batch_engine import _integer as _batch_integer
@@ -401,6 +402,10 @@ class AccountPool(ProgressFacade):
             return 'budget' if isinstance(error, ReadBudgetExceeded) else 'warmup', True, None
         if isinstance(error, PoolTimeoutError):
             return 'transport', True, self.policy.transient_retry_seconds
+        if isinstance(error, ProxyRefusedError):
+            # The account's proxy refused, was unreachable or silent: hold this
+            # account back like a transport failure and try the next one.
+            return 'proxy', True, self.policy.transient_retry_seconds
         if isinstance(error, (PoolError, BatchStorageError, BatchFormatError, ReadBudgetError)):
             return 'local', False, None
         finding = health.classify(error, include_reported=True)
@@ -441,7 +446,7 @@ class AccountPool(ProgressFacade):
                 row['verified_at'] = now
             if outcome in ('logged_out', 'banned', 'restricted', 'identity_mismatch'):
                 row['repair'] = outcome
-            if outcome in ('waiting', 'transport'):
+            if outcome in ('waiting', 'transport', 'proxy'):
                 deadline = _seconds(now + delay, 'retry deadline')
                 row['not_before'] = max(row['not_before'], deadline)
                 self._wait_ticks[account_id] = max(self._wait_ticks.get(account_id, 0), self._monotonic() + delay)
