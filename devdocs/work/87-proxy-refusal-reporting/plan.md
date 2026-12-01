@@ -5,6 +5,8 @@ effort: unknown
 
 # Plan — issue #87: report a proxy's refusal instead of a bare ConnectionError
 
+**Critic folded:** 2026-12-01 — 2 mitigations (3 steps changed, 0 added): Risk 1 robust and Risk 2 robust (`critic.md`), folded into steps 1 and 8. The doc-wording actions of Low 1 and Low 2 went into step 9. Lows 3–5 are left as recorded: release notes, the declared in-read boundary, the alias already in step 2.
+
 ## What is the task
 
 When an account's proxy does not open the tunnel to Telegram, tgdata must say so, with the proxy's own answer:
@@ -101,7 +103,7 @@ No persisted format, budget or retry policy moves.
 
 | Step | Description | Expected Output |
 |---|---|---|
-| 1 | `ProxyRefusedError` and the classifier `_proxy_failure` in `connection_engine.py` | the new type, its four facts, its message; a pure classifier over both class families |
+| 1 | `ProxyRefusedError` (with `__reduce__`) and the classifier `_proxy_failure` in `connection_engine.py` | the new type, its four facts, its message, a copy and pickle that round-trip; a pure classifier over both class families, gated on python-socks |
 | 2 | Connection mixin `_ProxyAnswer`; tgdata `ConnectionTcpFull` for proxied TCP; `ConnectionWebSocket` gains the mixin; `_new_client` passes the class for proxied TCP | every proxied connection records how its handshake ended; retries unchanged |
 | 3 | Client mixin `_ProxyAnswerClient.connect()` at the front of `_client_class` | every connect of a tgdata-built client raises `ProxyRefusedError` when its connection recorded a proxy failure |
 | 4 | `_authenticate` and `_ensure_connected` keep the type | the persistent client raises `ProxyRefusedError`, not `ConnectionError("Failed to …")` |
@@ -142,6 +144,8 @@ class ProxyRefusedError(ConnectionError):
         super().__init__(message)
 ```
 
+**Copy and pickle.** [folded: Risk 2, robust] `__reduce__` returns `(type(self), (self.proxy_type, self.proxy_failure, self.proxy_status, self.proxy_reason))`. Python rebuilds an exception by calling its class with `self.args` (the message), which this `__init__` cannot take. Every other public tgdata exception round-trips, and this one must too.
+
 **The message** is built from the facts only:
 - `the http proxy refused the connection to Telegram: 502 upstream-407`;
 - `the socks5 proxy could not be reached`;
@@ -149,17 +153,25 @@ class ProxyRefusedError(ConnectionError):
 
 **The classifier** is `_proxy_failure(error, proxy) -> Optional[dict]`. It is pure, and it never raises (everything inside it is guarded, returning `None` on any surprise).
 - **The kind** is `proxy['proxy_type']`, from the dict tgdata itself passes (`parse_proxy_url`). Anything other than `http`/`socks5`/`socks4` gives `None`.
-- **The order of tests (P1):**
-  1. `hasattr(error, 'error_code')` → `refused`. The status is `error.error_code` if it is an `int`, else `None`. The text is `str(error)`. For `http` with a status, a leading `"<status> "` is stripped, so the reason is the status line's phrase. An empty text gives `None`.
+- **The library gate.** [folded: Risk 1, robust] Return `None` unless Telethon is using python-socks: `telethon.network.connection.connection.python_socks is not None`. A PySocks error is never labelled, so the PySocks boundary in `desc.md` holds by construction.
+- **The order of tests** (P1, plus `critic_probe.py` C2): [folded: Risk 1, robust]
+  1. `hasattr(error, 'error_code')` → `refused`, with the status and reason (below).
   2. `isinstance(error, TimeoutError) or isinstance(error.__cause__, TimeoutError)` → `timed_out`, with no status and no reason.
-  3. `isinstance(error, OSError)` → `unreachable`, with no status and no reason.
-  4. anything else → `None`. It is not a proxy answer, so the error stays as it is.
+  3. `isinstance(error, OSError) and isinstance(error.__cause__, OSError)` → `unreachable`, with no status and no reason. This is python-socks' "could not connect to proxy" wrapper, in either class family. Its text names the proxy's address and is never used.
+  4. any other `isinstance(error, OSError)` → `refused`, with no status and no reason. The proxy was reached and broke off the handshake, for example with a reset (C2: a raw `ConnectionResetError` with no cause).
+  5. anything else → `None`. It is not a proxy answer, so the error stays as it is.
+- **The status and reason of rule 1.**
+  - The status is `error.error_code` if it is an `int`, else `None`.
+  - The reason is `str(error)` with a leading `(?:Proxy error: )?<status>` removed, when followed by a space or the end of the text. That gives the bare phrase for every python-socks version `setup.py` allows: 2.0–2.3 write `Proxy error: <status> <reason>`, and 2.4 and later write `<status> <reason>`. [folded: Risk 1, robust]
+  - An empty reason gives `None`.
 - **The text keeps every character the proxy sent, made valid Unicode.** python-socks decodes the status line with `surrogateescape`. Undecodable bytes become U+FFFD (encode with `surrogateescape`, decode with `replace`, and fall back to `encode('utf-8', 'replace')`), so a frame always encodes for any consumer. Nothing is cut: python-socks reads the answer in one receive (< 64 KiB).
 
 ### Output
 
 - `ProxyRefusedError` and `_proxy_failure` exist in `connection_engine.py`.
-- The classifier maps P1's six observed errors, in both class families, to the expected facts.
+- The classifier maps P1's six observed errors, in both class families, and C2's mid-handshake reset to the expected facts.
+- It returns `None` for PySocks-shaped errors and when python-socks is not Telethon's library.
+- A copy, a deep copy and a pickle round trip keep the four facts and the message.
 
 ### Safe in nature
 
@@ -167,11 +179,11 @@ True. New code; nothing calls it yet.
 
 ### Peripheral concepts
 
-`ProxyConfigError`/`AuthRequiredError` precedents (a type that callers can catch by its base), `parse_proxy_url`'s proxy dict, python-socks `ProxyError`/`ReplyError`, Telethon's `ConnectionErrorExtra` patch, the sanitised-vocabulary rule (no address in any fact).
+`ProxyConfigError`/`AuthRequiredError` precedents (a type that callers can catch by its base), `parse_proxy_url`'s proxy dict, python-socks `ProxyError`/`ReplyError` and `ProxyConnectionError`'s wrapping boundary, python-socks 2.x message formats, Telethon's `ConnectionErrorExtra` patch and its `python_socks`/PySocks choice, exception reconstruction (`__reduce__`), the sanitised-vocabulary rule (no address in any fact).
 
 ### Hardness Lvl
 
-2
+3 (raised from 2 by the fold: the rules follow python-socks' wrapping boundary across two class families and three version formats)
 
 ---
 
@@ -449,7 +461,13 @@ False. It changes the pool's classification.
 
 **New: `tgdata/smoke_tests/test_52_proxy_refusals.py`.** It is offline and loopback only. It uses local proxies with fixed answers: HTTP 502 `upstream-407`, HTTP 407, SOCKS5 reply 2, SOCKS5 rejected user name and password, a closed port, a silent proxy, and "refuse once, then accept and close". Each proxy counts its requests. The checks are grouped by the `desc.md` criterion they cover:
 1. **The type** (criteria 1–2): its base classes, its four attributes, its message.
-2. **The classifier** (P1): each answer in both class families. The original python-socks classes are built directly, and Telethon's patched ones come from a real `_proxy_connect`.
+2. **The classifier** (P1, C2): [folded: Risk 1, robust]
+   - each answer in both class families: the original python-socks classes built directly, and Telethon's patched ones from a real `_proxy_connect`;
+   - a reachable proxy that resets mid-handshake, for HTTP and for SOCKS5: `refused`, with no status;
+   - PySocks-shaped errors and a disabled python-socks gate: `None`;
+   - both python-socks message formats: the same bare reason.
+   - **One subprocess run** in which python-socks' asyncio module is imported *before* Telethon, so the original classes go through a real owned operation. The refusal must still surface as `ProxyRefusedError`.
+   - **Copy and pickle round trips** of `ProxyRefusedError` (Risk 2, robust).
 3. **No address or credentials anywhere** (criterion 3). The proxy URL uses a distinctive user name, password and port. Each must be absent from the message, the attributes, `__cause__`/`__context__` and the worker frame, along with `127.0.0.1`.
 4. **The worker** (criterion 4): a real `python -m tgdata.worker` subprocess, run once over TCP and once over WebSocket. The exact error frame is checked, and there is no health frame (criterion 15).
 5. **Owned operations and `ephemeral_client`** (criterion 5), over both transports.
@@ -473,6 +491,8 @@ False. It changes the pool's classification.
 - **test_37:** a `ProxyRefusedError` row in the `describe_error` table.
 - **test_40:** a `proxy` outcome row.
 - **`tgdata/smoke_tests/README.md`:** an entry for test_52.
+
+[folded: Risk 1, robust] [folded: Risk 2, robust] — item 2 above.
 
 ### Output
 
@@ -498,11 +518,12 @@ test_50's `capture_default_path` and `--print-baseline`, the worker manifest and
 
 - **`docs/worker.md`, the errors paragraph:**
   - add `proxy_error` to the category list, with its fields;
-  - say that `proxy_reason` is the proxy's own answer text, passed in full. It is the one field taken from outside tgdata, and it can contain whatever the proxy writes;
+  - say that `proxy_reason` is the proxy's answer, passed in full, as python-socks reports it: the HTTP reason phrase; for SOCKS, and for an empty or unparseable answer, python-socks' own description. It is the one field taken from outside tgdata, and callers must treat it as untrusted text; [Low 1, doc wording]
+  - say that a proxy which hangs up mid-handshake is `refused` with no status;
   - say that an unreachable or silent proxy carries no reason;
   - name the boundary: a proxy that starts refusing mid-read fails that read with `operation_error`/`ConnectionError`, and the next read's connect reports `proxy_error`.
 - **README, "Connecting through a proxy":** replace "makes the connection fail with `ConnectionError`" with the new type and its facts. It is still a `ConnectionError`, and nothing retries without the proxy. Add a short example of reading the facts.
-- **`docs/account_pool.md`:** describe the `proxy` outcome, which uses the same delay as a transport failure.
+- **`docs/account_pool.md`:** describe the `proxy` outcome, which uses the same delay as a transport failure. A held-back account shows `waiting` in `get_pool_status`, with `error_type` `ProxyRefusedError`. [Low 2, doc wording]
 
 ### Output
 
