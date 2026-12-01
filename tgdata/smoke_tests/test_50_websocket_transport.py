@@ -58,6 +58,7 @@ from telethon.crypto import AuthKey, AESModeCTR
 from telethon.network import MTProtoSender
 from telethon.network.connection.connection import Connection
 from telethon.network.connection.tcpobfuscated import ConnectionTcpObfuscated
+from telethon.network.connection.tcpfull import ConnectionTcpFull as TelethonTcpFull
 import telethon.client.telegrambaseclient as telethon_base
 
 from tgdata import connection_engine as ce
@@ -78,6 +79,11 @@ PROXY_LINE = "proxy = socks5://u:p@127.0.0.1:1080\n"
 
 # Today's default path, captured by capture_default_path() at a199c0c — before
 # any #67 code change — and pasted here. Step 9 re-captures and compares.
+# #87 changed the PROXIED path deliberately: a TCP account with a proxy now
+# passes connection=tgdata's ConnectionTcpFull (Telethon's own class plus the
+# record of how each proxy handshake ended), shown by _plain as "<ABCMeta>" in
+# the three proxied records. item9 checks the class itself. The direct path,
+# the route lines and the login binding are unchanged.
 BASELINE = json.loads(r'''
 {
  "direct": {
@@ -149,6 +155,7 @@ BASELINE = json.loads(r'''
      "0123456789abcdef0123456789abcdef"
     ],
     "kwargs": {
+     "connection": "<ABCMeta>",
      "device_model": "BaselineModel",
      "lang_code": "en",
      "proxy": {
@@ -169,6 +176,7 @@ BASELINE = json.loads(r'''
     ],
     "kwargs": {
      "auto_reconnect": false,
+     "connection": "<ABCMeta>",
      "connection_retries": 0,
      "device_model": "BaselineModel",
      "flood_sleep_threshold": 0,
@@ -196,6 +204,7 @@ BASELINE = json.loads(r'''
     "kwargs": {
      "auto_reconnect": false,
      "base_logger": "<logger tgdata.login.sdk>",
+     "connection": "<ABCMeta>",
      "connection_retries": 0,
      "device_model": "BaselineModel",
      "flood_sleep_threshold": 0,
@@ -966,6 +975,12 @@ async def item9_default_path(c):
           f"{name}: TelegramClient arguments unchanged for the ordinary, owned and login clients")
         c(now[name]['route_lines'] == BASELINE[name]['route_lines'], f"{name}: route log lines unchanged")
         c(now[name]['binding'] == BASELINE[name]['binding'], f"{name}: login binding hash unchanged")
+    built = ConnectionEngine(write_ini("conn_class.ini", PROXY_LINE))._new_client()
+    c(built._connection is ce.ConnectionTcpFull and issubclass(ce.ConnectionTcpFull, TelethonTcpFull),
+      f"proxied TCP: the connection class is tgdata's ConnectionTcpFull, a Telethon ConnectionTcpFull (#87): "
+      f"{built._connection.__module__}.{built._connection.__name__}")
+    direct = ConnectionEngine(write_ini("conn_direct.ini", ""))._new_client()
+    c(direct._connection is TelethonTcpFull, "direct TCP: Telethon's own ConnectionTcpFull, as before")
     code = ("import sys; from tgdata.connection_engine import ConnectionEngine as E; "
             f"E({write_ini('tcp_only.ini', '')!r})._new_client(); "
             "print('tgdata.websocket_transport' in sys.modules)")

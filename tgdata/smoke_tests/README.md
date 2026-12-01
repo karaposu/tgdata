@@ -249,6 +249,38 @@ once) and `test_canary_strict_client_flood_memory_is_inert` (the strict client n
 refuses the next file locally), plus test_37's `test_real_sender_attaches_the_sent_request`
 (a file-chunk error carries the sent `InvokeWithoutUpdatesRequest`).
 
+### Proxy refusals (offline)
+
+`python -m tgdata.smoke_tests.test_52_proxy_refusals` checks that a proxy which does
+not open the tunnel is reported as `ProxyRefusedError` (#87). It runs Telethon 1.45.0's
+real sender and connections, python-socks' real handshake, the real worker process and
+a real `AccountPool` against local proxies with fixed answers. Any connect outside
+loopback fails the test.
+
+- **The type:** a `ConnectionError` with four facts (`proxy_type`, `proxy_failure`,
+  `proxy_status`, `proxy_reason`), a facts-only message, and copy, deepcopy and pickle
+  round trips.
+- **The classifier:** python-socks' original and Telethon-patched error classes,
+  python-socks 2.x's message format, a reset mid-handshake (`refused`), and the PySocks
+  gate (never named).
+- **Where it surfaces:**
+  - the worker's `proxy_error` frame, over TCP and the WebSocket transport, with no
+    health frame;
+  - owned operations, `ephemeral_client` and the persistent client;
+  - the pool's `proxy` outcome, with the account held back and the next tried.
+- **What it must not do:**
+  - leak the proxy's address, port, user name or password anywhere;
+  - change Telethon's retry count;
+  - relabel a failure after a good handshake, or read an earlier connect's record;
+  - produce a health verdict.
+
+**Its canary (`test_13_canary`): RUN IT AFTER ANY TELETHON OR PYTHON-SOCKS UPGRADE.**
+It checks the internals the capture relies on:
+- Telethon's connect loop swallowing the handshake's error;
+- `MTProtoSender.connect` keeping its connection;
+- `_proxy_connect`'s signature and its callers;
+- the `python_socks` gate.
+
 ### Run Individual Test:
 ```bash
 # Basic tests
