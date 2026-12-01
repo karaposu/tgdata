@@ -43,6 +43,8 @@ None open. Every behavioural premise was closed offline by `plan_probe.py` (in t
       - `refused` = the error carries `error_code`;
       - `timed_out` = it is, or is caused by, a `TimeoutError`;
       - `unreachable` = any other `OSError`.
+
+      *Superseded by the fold (step 1):* `critic_probe.py` C2 showed that a reachable proxy which resets mid-handshake raises a raw `OSError` with no cause. So `unreachable` requires an `OSError` cause, and any other `OSError` is `refused`.
     - **The answers:**
 
       | Answer | `error_code` | `str` |
@@ -161,7 +163,7 @@ class ProxyRefusedError(ConnectionError):
   4. any other `isinstance(error, OSError)` → `refused`, with no status and no reason. The proxy was reached and broke off the handshake, for example with a reset (C2: a raw `ConnectionResetError` with no cause).
   5. anything else → `None`. It is not a proxy answer, so the error stays as it is.
 - **The status and reason of rule 1.**
-  - The status is `error.error_code` if it is an `int`, else `None`.
+  - The status is `int(error.error_code)` when it is an integer, which includes the `IntEnum` python-socks uses for a SOCKS reply code, but never a `bool`; otherwise `None`. (Implementation note, `b438f6e`: the plan's first wording, "if it is an `int`", would have dropped every SOCKS status.)
   - The reason is `str(error)` with a leading `(?:Proxy error: )?<status>` removed, when followed by a space or the end of the text. That gives the bare phrase for every python-socks version `setup.py` allows: 2.0–2.3 write `Proxy error: <status> <reason>`, and 2.4 and later write `<status> <reason>`. [folded: Risk 1, robust]
   - An empty reason gives `None`.
 - **The text keeps every character the proxy sent, made valid Unicode.** python-socks decodes the status line with `surrogateescape`. Undecodable bytes become U+FFFD (encode with `surrogateescape`, decode with `replace`, and fall back to `encode('utf-8', 'replace')`), so a frame always encodes for any consumer. Nothing is cut: python-socks reads the answer in one receive (< 64 KiB).
