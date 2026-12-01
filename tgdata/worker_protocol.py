@@ -10,7 +10,7 @@ from telethon.errors import AuthKeyError, RPCError, UnauthorizedError
 
 from . import health, owned_health
 from .account_operation import AccountIdentityError
-from .connection_engine import AuthRequiredError, ProxyConfigError, _BANNED
+from .connection_engine import AuthRequiredError, ProxyConfigError, ProxyRefusedError, _BANNED
 from .group_operations import GroupReferenceError, GroupResponseError, _parse_target
 from .history_window import _HistoryWindow
 from .join_budget import JoinBudgetError, JoinBudgetExceeded
@@ -272,6 +272,23 @@ def describe_error(error):
         result['category'] = 'group_error'
     elif isinstance(error, ProxyConfigError):
         result['category'] = 'configuration_error'
+    elif isinstance(error, ProxyRefusedError):
+        # The proxy, not Telegram, did not open the tunnel. proxy_reason is the
+        # one free-text field: the proxy's own answer, passed in full by the
+        # maintainer's decision (issue #87). Never the proxy's address.
+        result['category'] = 'proxy_error'
+        kind = _optional(lambda: error.proxy_type)
+        if type(kind) is str and kind in ('http', 'socks5', 'socks4'):
+            result['proxy_type'] = kind
+        failure = _optional(lambda: error.proxy_failure)
+        if type(failure) is str and failure in ('refused', 'unreachable', 'timed_out'):
+            result['proxy_failure'] = failure
+        status = _optional(lambda: error.proxy_status)
+        if type(status) is int and 0 <= status < (1 << 31):
+            result['proxy_status'] = status
+        reason = _optional(lambda: error.proxy_reason)
+        if type(reason) is str:
+            result['proxy_reason'] = reason
     elif isinstance(error, RPCError):
         result['category'] = 'telegram_error'
         # Named SDK classes have a bounded canonical name. Generic RPC .message

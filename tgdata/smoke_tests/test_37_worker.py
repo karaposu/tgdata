@@ -24,7 +24,7 @@ from telethon.tl.core.rpcresult import RpcResult
 from telethon.tl.tlobject import TLRequest
 from telethon._updates import SessionState
 from tgdata import MessageBatch, ReadBudget, JoinBudget
-from tgdata.connection_engine import (AuthRequiredError, ConnectionEngine, ProxyConfigError,
+from tgdata.connection_engine import (AuthRequiredError, ConnectionEngine, ProxyConfigError, ProxyRefusedError,
                                       TransportConfigError)
 from tgdata.group_operations import GroupReferenceError
 from tgdata.worker_engine import Worker, WorkerAccount
@@ -762,6 +762,13 @@ async def test_non_rpc_records_unchanged():
         (ProxyConfigError(SECRET), {'category': 'configuration_error', 'type': 'ProxyConfigError'}),
         (TransportConfigError(SECRET), {'category': 'configuration_error', 'type': 'TransportConfigError'}),
         (ValueError(SECRET), {'category': 'operation_error', 'type': 'ValueError'}),
+        # #87: the proxy, not Telegram, refused; proxy_reason is the one free-text field.
+        (ProxyRefusedError('http', 'refused', 502, 'upstream-407'),
+         {'category': 'proxy_error', 'type': 'ProxyRefusedError', 'proxy_type': 'http',
+          'proxy_failure': 'refused', 'proxy_status': 502, 'proxy_reason': 'upstream-407'}),
+        (ProxyRefusedError('socks5', 'unreachable'),
+         {'category': 'proxy_error', 'type': 'ProxyRefusedError', 'proxy_type': 'socks5',
+          'proxy_failure': 'unreachable'}),
         # Only the RPC-error branch names a request, never a wrapper's cause.
         (caused, {'category': 'operation_error', 'type': 'RuntimeError'}),
     ]
