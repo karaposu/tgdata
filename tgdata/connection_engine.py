@@ -27,6 +27,7 @@ from telethon.errors import (
     FloodWaitError, AuthKeyUnregisteredError, UnauthorizedError, AuthKeyError, RPCError, MultiError,
 )
 from telethon.sessions import StringSession
+from telethon.network.connection.tcpfull import ConnectionTcpFull as _TelethonTcpFull
 
 from . import health
 from .health import telegram_error_name as _telegram_error_name
@@ -135,10 +136,12 @@ class _AnswerEvidence:
 def _client_class(base):
     """The client class _new_client() builds: `base` (Telethon's
     TelegramClient, or whatever stands in for it in a test) with
-    answer evidence, owned join admission, optional read budgets and per-call flood thresholds
+    the proxy's answer on a failed connect, answer evidence, owned join
+    admission, optional read budgets and per-call flood thresholds
     in front of it. Cached per base."""
     return type(f"Tgdata{base.__name__}",
-                (_AnswerEvidence, JoinClientMixin, BudgetClientMixin, BatchHeartbeatMixin, _PerCallFloodThreshold, base), {})
+                (_ProxyAnswerClient, _AnswerEvidence, JoinClientMixin, BudgetClientMixin,
+                 BatchHeartbeatMixin, _PerCallFloodThreshold, base), {})
 
 
 class ProxyConfigError(ValueError):
@@ -164,6 +167,164 @@ class TransportConfigError(ProxyConfigError):
     A ProxyConfigError, so every check for "the configured route to Telegram
     cannot be used" covers it: polling stops, the worker reports a
     configuration_error, and the account pool stops the account (ValueError)."""
+
+
+class ProxyRefusedError(ConnectionError):
+    """The account's proxy did not open the tunnel to Telegram (issue #87).
+
+    .proxy_type    'http', 'socks5' or 'socks4'
+    .proxy_failure 'refused' (the proxy answered no, or broke off the
+                   handshake), 'unreachable' (no connection to the proxy) or
+                   'timed_out' (the proxy did not answer in time)
+    .proxy_status  the HTTP status, or the SOCKS reply code, when the proxy
+                   gave one; else None
+    .proxy_reason  the proxy's answer in full, as python-socks reports it
+                   (the HTTP reason phrase; python-socks' own description
+                   for a SOCKS reply or an unparseable answer), when there
+                   was one; else None. Untrusted text.
+
+    Never the proxy's address or credentials, and it carries no cause.
+
+    A ConnectionError, so existing handlers keep catching it, and
+    Telethon's retries ran exactly as before it was raised. Only a connect
+    reports it: a connection Telethon opens during a read (a download from
+    another data centre) or in a background reconnect still fails with a
+    plain ConnectionError, and the next connect reports this. Recognised for
+    python-socks, the proxy library tgdata's `proxy` extra installs; with
+    PySocks a refusal stays a plain ConnectionError."""
+
+    def __init__(self, proxy_type: str, proxy_failure: str,
+                 proxy_status: Optional[int] = None, proxy_reason: Optional[str] = None):
+        self.proxy_type = proxy_type
+        self.proxy_failure = proxy_failure
+        self.proxy_status = proxy_status
+        self.proxy_reason = proxy_reason
+        if proxy_failure == 'unreachable':
+            message = f"the {proxy_type} proxy could not be reached"
+        elif proxy_failure == 'timed_out':
+            message = f"the {proxy_type} proxy did not answer in time"
+        else:
+            answer = " ".join(str(part) for part in (proxy_status, proxy_reason) if part is not None)
+            message = f"the {proxy_type} proxy refused the connection to Telegram" + (
+                f": {answer}" if answer else "")
+        super().__init__(message)
+
+    def __reduce__(self):
+        # Python rebuilds an exception from self.args (the message), which
+        # this __init__ cannot take: copy and pickle rebuild from the facts.
+        return (type(self), (self.proxy_type, self.proxy_failure, self.proxy_status, self.proxy_reason))
+
+
+_PROXY_TYPES = ('http', 'socks5', 'socks4')
+
+
+def _plain_text(value: str) -> str:
+    """Every character the proxy sent, as valid Unicode: python-socks
+    decodes its answer with surrogateescape, so an undecodable byte becomes
+    U+FFFD instead of a lone surrogate no JSON consumer can take."""
+    try:
+        return value.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+    except UnicodeError:
+        return value.encode('utf-8', 'replace').decode('utf-8', 'replace')
+
+
+def _proxy_failure(error: BaseException, proxy) -> Optional[Dict[str, Any]]:
+    """How a proxy handshake that raised `error` ended, as ProxyRefusedError's
+    keyword arguments, or None when it is not a proxy answer tgdata can name.
+    Never raises.
+
+    Telethon replaces python-socks' error classes on its first proxy connect
+    (ProxyError becomes a ConnectionError subclass with .error_code; the
+    connect and timeout errors become plain ConnectionErrors), unless
+    python-socks' asyncio module was imported first, when the originals
+    arrive. The rules hold for both, and follow python-socks' own wrapping:
+      .error_code             a refusal: an HTTP status, a SOCKS reply, an
+                              authentication failure, an unusable answer
+      a TimeoutError          timed out (the error itself or its cause)
+      OSError caused by one   unreachable: python-socks' "could not connect
+                              to proxy" (its text names the proxy; unused)
+      any other OSError       refused: the proxy was reached, then broke off
+                              the handshake (a reset)
+    Errors from PySocks, the other library Telethon accepts, are not named."""
+    try:
+        from telethon.network.connection import connection as telethon_connection
+        if getattr(telethon_connection, 'python_socks', None) is None:
+            return None                     # PySocks is in use: not recognised
+        proxy_type = proxy.get('proxy_type') if isinstance(proxy, dict) else None
+        if proxy_type not in _PROXY_TYPES:
+            return None
+        cause = error.__cause__
+        if hasattr(error, 'error_code'):
+            code = error.error_code         # an int, or an IntEnum for a SOCKS reply
+            status = int(code) if isinstance(code, int) and not isinstance(code, bool) else None
+            reason = _plain_text(str(error))
+            if status is not None:
+                reason = re.sub(rf'\A(?:Proxy error: )?{status}(?: |\Z)', '', reason, count=1)
+            return dict(proxy_type=proxy_type, proxy_failure='refused',
+                        proxy_status=status, proxy_reason=reason or None)
+        if isinstance(error, TimeoutError) or isinstance(cause, TimeoutError):
+            return dict(proxy_type=proxy_type, proxy_failure='timed_out')
+        if isinstance(error, OSError) and isinstance(cause, OSError):
+            return dict(proxy_type=proxy_type, proxy_failure='unreachable')
+        if isinstance(error, OSError):
+            return dict(proxy_type=proxy_type, proxy_failure='refused')
+        return None
+    except Exception:  # noqa: BLE001 — classification must never replace the error
+        return None
+
+
+class _ProxyAnswer:
+    """Connection mixin (issue #87): remembers how this connection's latest
+    proxy handshake ended — None when it succeeded or none has run.
+
+    Telethon's connect loop swallows the handshake's error and raises a new
+    bare ConnectionError, so this is the only place the proxy's answer can
+    be seen. The error is re-raised unchanged, so Telethon retries exactly
+    what it retried before. _ProxyAnswerClient reads the record."""
+
+    _tgdata_proxy_failure = None
+
+    async def _proxy_connect(self, *args, **kwargs):
+        try:
+            sock = await super()._proxy_connect(*args, **kwargs)
+        except Exception as error:
+            self._tgdata_proxy_failure = _proxy_failure(error, self._proxy)
+            raise
+        self._tgdata_proxy_failure = None
+        return sock
+
+
+class ConnectionTcpFull(_ProxyAnswer, _TelethonTcpFull):
+    """Telethon's default connection, for TCP accounts with a proxy: the same
+    class plus the handshake record (_ProxyAnswer). It keeps Telethon's name
+    so Telethon's log lines ("…:443/TcpFull") read the same."""
+
+
+class _ProxyAnswerClient:
+    """Client mixin (issue #87): a connect whose own connection recorded a
+    proxy failure raises ProxyRefusedError instead of what Telethon raised
+    (its bare "Connection to Telegram failed N time(s)", or python-socks'
+    own ProxyError when that module was imported before Telethon's).
+
+    Only the connection built by THIS connect counts: Telethon builds a new
+    one on every connect(), so a connect that fails before building one
+    never reads an earlier connect's record. Any other failure, including
+    one after a successful handshake, is raised as it was. The new error is
+    raised outside the except block, so it carries no context and none of
+    python-socks' text, which can name the proxy's address."""
+
+    async def connect(self):
+        before = getattr(getattr(self, '_sender', None), '_connection', None)
+        failure = None
+        try:
+            return await super().connect()
+        except Exception:
+            current = getattr(getattr(self, '_sender', None), '_connection', None)
+            if current is not before:
+                failure = getattr(current, '_tgdata_proxy_failure', None)
+            if failure is None:
+                raise
+        raise ProxyRefusedError(**failure)
 
 
 # URL scheme -> Telethon proxy type. 'socks5h' / 'socks4a' are accepted as
@@ -585,8 +746,10 @@ class ConnectionEngine:
         each pool connection, and every use-and-close lookup — is built here.
 
         With a proxy configured, the client carries it and ALL its traffic
-        (including Telethon's own reconnects) goes through it; if the proxy is
-        down, connecting fails with ConnectionError — nothing retries directly.
+        (including Telethon's own reconnects) goes through it; if the proxy
+        refuses, is down or does not answer, connecting fails with
+        ProxyRefusedError (a ConnectionError naming what the proxy said) —
+        nothing retries directly.
         With no proxy configured the client is direct, exactly as before.
         The config is read first, so a ProxyConfigError (bad URL, missing
         library, require_proxy without a proxy) stops before any socket opens.
@@ -595,7 +758,10 @@ class ConnectionEngine:
         (websocket_transport.py): every connection it opens — reconnects and
         other data centres included — reaches Telegram's WebSocket door by
         hostname, never by IP, through the proxy when one is configured.
-        Without the key nothing changes: no `connection=` argument is passed.
+        A TCP account with a proxy carries ConnectionTcpFull: Telethon's
+        default connection plus the record of how each proxy handshake ended,
+        which a failed connect reports as ProxyRefusedError (issue #87). A
+        direct TCP account passes no `connection=` argument, exactly as before.
 
         Every client also carries the account's pinned device identity, if the
         config sets one; unpinned fields keep Telethon's machine defaults.
@@ -640,6 +806,8 @@ class ConnectionEngine:
             # loads the module, so nothing in it can affect one.
             from .websocket_transport import ConnectionWebSocket
             client_options = dict(client_options, connection=ConnectionWebSocket)
+        elif config.proxy:
+            client_options = dict(client_options, connection=ConnectionTcpFull)
         name = session_file or config.session_file
         session = StoredSession(self.session_store, name) if self.session_store is not None else name
         client = _client_class(_client_base or TelegramClient)(
@@ -867,10 +1035,11 @@ class ConnectionEngine:
             logger.error(f"Authentication failed: {e}")
             raise
 
-        except ProxyConfigError as e:
+        except (ProxyConfigError, ProxyRefusedError) as e:
             # The configured route cannot be used (e.g. the WebSocket
             # transport's TransportConfigError): keep the type, so callers
-            # stop instead of retrying a ConnectionError.
+            # stop instead of retrying a ConnectionError. A proxy's refusal
+            # keeps its type too: its cause is known and must reach the caller.
             logger.error(f"Authentication failed: {e}")
             raise
 
@@ -970,9 +1139,9 @@ class ConnectionEngine:
                 self._pool.mark_rate_limited(client, wait_time)
             await heartbeat_sleep(wait_time)
             await client.connect()
-        except ProxyConfigError as e:
+        except (ProxyConfigError, ProxyRefusedError) as e:
             logger.error(f"Connection failed: {e}")
-            raise                                   # the route cannot be used: keep the type
+            raise                                   # the route cannot be used / the proxy said why: keep the type
         except Exception as e:
             logger.error(f"Connection failed: {e}")
             raise ConnectionError(f"Failed to connect: {e}")
