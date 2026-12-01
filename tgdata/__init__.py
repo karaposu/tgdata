@@ -24,7 +24,7 @@ from .group_operations import (
 )
 from .group_profile import GroupProfile, GroupPinnedMessage
 from .group_activity import GroupActivity, ActivityMessage
-from .connection_engine import AuthRequiredError, ProxyConfigError, TransportConfigError
+from .connection_engine import AuthRequiredError, ProxyConfigError, ProxyRefusedError, TransportConfigError
 from .login import LoginFlow, LoginStatus, LoginError
 from .discovery_engine import DiscoveryInterrupted
 from .message_batch import MessageBatch, BatchFormatError
@@ -122,6 +122,7 @@ __all__ = [
     "GroupResponseError",
     "AuthRequiredError",
     "ProxyConfigError",
+    "ProxyRefusedError",
     "TransportConfigError",
     "DiscoveryInterrupted",
     "MessageBatch",

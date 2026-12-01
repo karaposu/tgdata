@@ -307,7 +307,7 @@ Errors contain a category and exception type, plus selected fixed metadata such
 as budget status, expected/actual account IDs or wait seconds. They never include
 raw exception messages, reprs or tracebacks. Categories include `worker_error`,
 `operation_error`, `authentication_required`, `identity_mismatch`, `allowance_error`,
-`group_error`, `configuration_error` and `telegram_error`. Local refusal codes
+`group_error`, `configuration_error`, `proxy_error` and `telegram_error`. Local refusal codes
 include `unknown_account`, `unknown_operation`, `stale_request_id`,
 `invalid_parameters`, `join_disabled` and `media_disabled`. Treat unknown categories/types as errors.
 A `telegram_error` also names the Telegram request that failed, in `request`, when it can be
@@ -322,6 +322,38 @@ or `AUTH_KEY_UNREGISTERED`, or an existing banned-account code. Unknown Telegram
 text is omitted even when it looks like a code. The same rule applies to terminal
 errors, `delivery_failed.source_error` and fatal diagnostics. Ordinary library
 `AuthRequiredError.reason` values are unchanged.
+
+**`proxy_error`: the account's proxy did not open the tunnel to Telegram.** The
+proxy, not Telegram, said no, so the account's standing with Telegram is not in
+question and no health frame is sent. The type is `ProxyRefusedError`. It carries:
+- `proxy_type`: `http`, `socks5` or `socks4`;
+- `proxy_failure`:
+  - `refused`: the proxy answered no, or broke off the handshake;
+  - `unreachable`: no connection to the proxy;
+  - `timed_out`: the proxy did not answer in time;
+- `proxy_status`: the HTTP status, or the SOCKS reply code, when the proxy gave one;
+- `proxy_reason`: the proxy's answer, passed in full, as python-socks reports it:
+  - for HTTP, the status line's reason phrase;
+  - for a SOCKS reply, or for an empty or unparseable answer, python-socks' own
+    description.
+
+```json
+{"category":"proxy_error","type":"ProxyRefusedError","proxy_type":"http","proxy_failure":"refused","proxy_status":502,"proxy_reason":"upstream-407"}
+```
+
+`proxy_reason` is the one field taken from outside tgdata, and the one exception to
+"never raw messages" above. Treat it as untrusted text. It is absent when the proxy was
+unreachable or silent, and when it hung up mid-handshake (`refused` with no status).
+The frame never contains the proxy's address, port or credentials. Telethon retries
+the connect as it always did before the error is reported. The read has no
+`partial_result`: nothing was read.
+
+Only a connect reports `proxy_error`. A proxy that starts refusing in the middle of a
+read, when that read opens a connection to another data centre for a download (every
+such connection goes through the proxy), fails that read as `operation_error` /
+`ConnectionError` with its `partial_result`. The next read's connect reports
+`proxy_error`. A proxy refusal is recognised with python-socks, which tgdata's `proxy`
+extra installs; with PySocks it stays an `operation_error`.
 
 Successful message/group data and intended health labels still contain application
 data: this sanitization does not make protocol output public or suitable for logs.

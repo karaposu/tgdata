@@ -256,8 +256,29 @@ require_proxy = true
   IP.
 - **No fallback, ever.** A malformed URL, a missing proxy library, or
   `require_proxy` without a proxy raises `tgdata.ProxyConfigError` before any
-  connection opens. A proxy that is down or refuses the tunnel makes the
-  connection fail with `ConnectionError`. Nothing retries without the proxy.
+  connection opens. Nothing retries without the proxy.
+- **A proxy that does not open the tunnel says why.** The connect raises
+  `tgdata.ProxyRefusedError`, which is still a `ConnectionError`, after Telethon's
+  usual retries. Its attributes:
+  - `proxy_type`: `http`, `socks5` or `socks4`;
+  - `proxy_failure`: `refused`, `unreachable` or `timed_out`;
+  - `proxy_status`: the HTTP status, or the SOCKS reply code;
+  - `proxy_reason`: the proxy's answer in full, as python-socks reports it. It is
+    untrusted text.
+
+  The error never carries the proxy's address or credentials. The worker reports it
+  as `proxy_error`, and the account pool as the outcome `proxy`.
+
+  ```python
+  try:
+      batch = await tg.get_message_batch("@channelname", after_id=100)
+  except tgdata.ProxyRefusedError as e:
+      print(e.proxy_failure, e.proxy_status, e.proxy_reason)   # refused 407 Proxy Authentication Required
+  ```
+
+  Only a connect reports it. A connection opened in the middle of a read (a
+  download from another data centre) still fails that read with a plain
+  `ConnectionError`. This needs python-socks, which the extra below installs.
 - **Install the extra:** `pip install 'tgdata[proxy]'`, which pulls in
   `python-socks[asyncio]`.
 - **Logs and health checks show the proxy masked**
