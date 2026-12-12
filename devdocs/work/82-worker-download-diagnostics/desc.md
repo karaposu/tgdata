@@ -13,7 +13,7 @@ The body states the three requests and stands. This description settles what it 
   - It says plainly that a file's flood wait is often about that one file.
   - It says that marked refusals (#81) now produce a health frame.
 - **How item 2 is switched on, and what it may write.** An optional worker-manifest key names a log file. tgdata writes the lines itself, from its own hooks. Telethon's and the standard library's log records are never forwarded.
-- **What item 3's fields are:** `request`, `dc_id`, `connection`. They appear only on connection failures.
+- **What item 3's fields are:** a nested `failed_at` (`request`, `dc_id`, `connection`), which appears only on connection failures.
 
 ## Problem Statement
 
@@ -50,7 +50,7 @@ All are verified **offline, in the real composition**: Telethon 1.45.0's real `_
 7. **On with one manifest key.** An optional manifest key names a log file, relative to the manifest like other paths. `serve()` and `Worker` take the matching argument. The file is opened for appending.
 8. **JSON lines with fixed keys, written by tgdata's own hooks.** Each line has a time, an event name and only that event's fixed fields. The events are:
    - job start and job end (request id, operation, account id, outcome category and type);
-   - each connect attempt and its outcome, including #87's proxy facts but never the proxy's address;
+   - each client connect and its outcome, and for an account with a proxy each handshake attempt, including #87's proxy facts but never the proxy's address;
    - each request through the `_call` seam: request name, data-centre number, `main` or `download` connection, outcome (`ok`, Telegram's error name, or the exception type), elapsed milliseconds;
    - each file: message id, media kind, declared size, bytes received at a bounded rate, and completion, failure or mark.
 9. **Never sensitive data.** A test with distinctive message text, file references, session name, credentials and proxy host finds none of them in the log, nor any IP.
@@ -58,10 +58,12 @@ All are verified **offline, in the real composition**: Telethon 1.45.0's real `_
 
 **Item 3: where a connection failure happened**
 
-11. **The error names where it failed.** When a read fails because a connection dropped or failed under a request (a non-RPC, non-local error raised through the `_call` seam), its `operation_error` record adds:
+11. **The error names where it failed.** When a read fails because a connection dropped or failed under a request (a non-RPC, non-local error raised through the `_call` seam), its `operation_error` record adds one nested object, `failed_at`. *(Revised by the critic, Risk 2: a nested object keeps #73's top-level `request` exclusive to `telegram_error`.)* It holds:
     - `request`: the innermost request in flight, e.g. `messages.GetHistoryRequest` or `upload.GetFileRequest`;
     - `dc_id`: the data-centre number;
     - `connection`: `main` or `download`.
+
+    The failures this covers include network errors, end of stream, and Telethon's transport-level failures (including the transport flood).
 
     This is checked for a drop under a history page and under a file chunk on another data centre.
 12. **Nothing else gains these fields.**

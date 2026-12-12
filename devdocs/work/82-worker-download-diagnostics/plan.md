@@ -5,6 +5,8 @@ effort: unknown
 
 # Plan — issue #82: file-request health events, an opt-in worker log, and where a connection failed
 
+**Critic folded:** 2026-12-12 — 2 mitigations (3 steps changed, 0 added): Risk 1 robust and Risk 2 robust (`critic.md`), folded into steps 3, 7 and 9. The one-line actions of Lows 1, 3, 4 and 6 went into steps 2 and 7. Lows 2 and 5 are left as recorded: release notes, and serial reads.
+
 ## What is the task
 
 Make a failed or hanging worker read explain itself, in three additive ways (`desc.md`):
@@ -64,7 +66,7 @@ Nothing changes what a read returns. The legacy and pool health paths are untouc
 |---|---|---|
 | 1 | `_AnswerEvidence.__call__` marks its request in a context variable | the seam can tell an already-noted request from one that bypassed `__call__` |
 | 2 | `_RequestSeam` (outermost `_call` mixin): owned evidence for requests that bypassed `__call__` | file-request flood waits produce one owned health event; answered file requests count as recovery evidence |
-| 3 | `_RequestSeam`: tag connection-type failures with `request`, `dc_id`, `connection` (innermost wins); `describe_error` adds them to `operation_error` | a dropped connection's error record names where it failed |
+| 3 | `_RequestSeam`: tag connection-ending failures (fixed families, Telethon's included) with request, data centre and connection (innermost wins); `describe_error` reports them as a nested `failed_at` on `operation_error` | a dropped connection's error record names where it failed, without touching #73's top-level `request` |
 | 4 | `tgdata/diagnostics.py`: the sink, per-event fixed schema, job scope, failure-safe writes | a sanitised JSON-lines writer, inert unless a sink is active |
 | 5 | Diagnostics call sites: request lines (`_RequestSeam`), connect lines (`_ProxyAnswerClient`, `_ProxyAnswer`), file lines (`BatchEngine`) | every event type written from tgdata's own hooks |
 | 6 | Worker: manifest key `diagnostics_log`, `serve()` / `Worker` argument, job start/end lines, close | the log switches on with one key; off keeps today's silence |
@@ -145,6 +147,7 @@ class _RequestSeam:
   - **Legacy `TgData` calls are untouched.** Their `_Call.note_rpc_error` is a no-op, and their answer ticks stay at `__call__`.
   - **Pool sources are untouched.** Their `PoolMonitor` uses the legacy `_Call` and already reports a file error that escapes the call.
   - Both are unchanged, as criterion 5 requires.
+- **`_AnswerEvidence`'s docstring is updated.** It said requests "Telethon sends past `__call__` … count as no evidence", which is no longer true for owned clients. [Low 6]
 - **One event per request.** `noted` skips every request `__call__` already noted. A history-page flood wait is still noted once, at `__call__` (criterion 2).
 - **What becomes an event.** `_OwnedCall.note_rpc_error` already classifies, names the request with `_request_key(error.request)` (so `upload.GetFileRequest`), records the event and appends it to the call's events. A marked refusal is a raised RPC error at this seam before `BatchEngine` catches it, so it is noted too (criterion 1).
 - **Answers, as recovery evidence.** `note_answer` adds `upload.GetFileRequest` to the call's `requests`, so `_OwnedHealthMonitor._recover` clears an older `upload.GetFileRequest` wait at the end of a later successful owned call (criterion 4).
@@ -172,7 +175,13 @@ False. It changes which events owned operations emit.
 
 ### Proposed changes
 
-**In `_RequestSeam`'s `except BaseException as exc`:** when `exc` is an `OSError` or `EOFError` (which includes `asyncio.IncompleteReadError`, `ConnectionError` and `TimeoutError`), and `exc` carries no tag yet (the innermost wins), set the tag:
+**In `_RequestSeam`'s `except BaseException as exc`:** [folded: Risk 1, robust] when `exc` belongs to one of the families a connection ends with, and carries no tag yet (the innermost wins), set the tag. The families:
+- `OSError`, which includes `ConnectionError` and `TimeoutError`;
+- `EOFError`, which includes `asyncio.IncompleteReadError`;
+- `BufferError`, which includes Telethon's `InvalidBufferError`: the transport-level 429 flood and the 404 unknown key;
+- Telethon's protocol-level classes from `telethon.errors.common`: `AuthKeyNotFound`, `SecurityError`, `InvalidChecksumError`, `TypeNotFoundError`.
+
+These are what `MTProtoSender._disconnect(error=...)` hands an in-flight request when its connection ends (`mtprotosender.py:343-345`, `:538`, `:566`, `:942`). The tag:
 
 ```python
 exc._tgdata_failed_at = (request_key, dc_id, connection)
@@ -185,29 +194,32 @@ exc._tgdata_failed_at = (request_key, dc_id, connection)
 - **No local error can qualify** (checked): tgdata's local errors (`ReadBudgetError`, `JoinBudgetError`, `BatchStorageError`, `BatchFormatError`, `PoolError`, `AccountIdentityError`) are `RuntimeError` / `ValueError`, not `OSError`.
 - **Two tgdata errors are `OSError`s:** `ProxyRefusedError` and `AuthRequiredError`. Each has its own `describe_error` category, and the fields are added only to `operation_error`.
 
-**In `worker_protocol.describe_error`,** after the category branches:
+**In `worker_protocol.describe_error`,** after the category branches, the location goes into **one nested object, `failed_at`**. [folded: Risk 2, robust] The top-level `request` stays exclusive to `telegram_error`, as `docs/worker.md` documents (#73), and as #81's relay guidance relies on:
 
 ```python
 if result['category'] == 'operation_error':
     where = _optional(lambda: error._tgdata_failed_at)
     if type(where) is tuple and len(where) == 3:
         request, dc_id, connection = where
-        if type(request) is str and _REQUEST.fullmatch(request): result['request'] = request
-        if type(dc_id) is int and 0 < dc_id < 1000: result['dc_id'] = dc_id
-        if connection in ('main', 'download'): result['connection'] = connection
+        failed_at = {}
+        if type(request) is str and _REQUEST.fullmatch(request): failed_at['request'] = request
+        if type(dc_id) is int and 0 < dc_id < 1000: failed_at['dc_id'] = dc_id
+        if connection in ('main', 'download'): failed_at['connection'] = connection
+        if failed_at:
+            result['failed_at'] = failed_at
 ```
 
-The record never carries an IP: only the data-centre number.
+The record never carries an IP: only the data-centre number. The nested shape follows the existing nested `status` on `allowance_error`.
 
 ### Output
 
 A drop under a history page reports:
 
 ```json
-{"category":"operation_error","type":"IncompleteReadError","request":"messages.GetHistoryRequest","dc_id":2,"connection":"main"}
+{"category":"operation_error","type":"IncompleteReadError","failed_at":{"request":"messages.GetHistoryRequest","dc_id":2,"connection":"main"}}
 ```
 
-A drop under a chunk on another data centre reports `"request":"upload.GetFileRequest","dc_id":<n>,"connection":"download"`. RPC, local, `proxy_error` and `authentication_required` records are unchanged.
+A drop under a chunk on another data centre reports `"failed_at":{"request":"upload.GetFileRequest","dc_id":<n>,"connection":"download"}`. So does a transport-level flood (`InvalidBufferError`) or a lost key (`AuthKeyNotFound`). RPC, local, `proxy_error` and `authentication_required` records are unchanged.
 
 ### Safe in nature
 
@@ -361,7 +373,9 @@ False. The manifest schema and the worker's construction change.
 - **`docs/worker.md`:**
   - **Health:** file requests now produce health frames; a file's flood wait is often about that one file (#81), so `waiting` for `upload.GetFileRequest` does not mean every file must wait.
   - **The "Files Telegram refuses" section:** replace "a marked file produces no health frame" with "a marked file's refusal produces the same health frame as any flood wait".
-  - **Errors:** `request`, `dc_id` and `connection` on an `operation_error` caused by a connection failure.
+  - **Errors:** a nested `failed_at` (`request`, `dc_id`, `connection`) on an `operation_error` caused by a connection failure. [folded: Risk 2, robust] Say which families count: network errors, end of stream, and Telethon's transport-level classes, including the 429 transport flood. [folded: Risk 1, robust] Keep the sentence that the top-level `request` appears only on `telegram_error`.
+  - **An account verdict on a download connection to another data centre** is recorded as for any request. [Low 1]
+  - **Diagnostics log:** keep it on local disk, because writes are synchronous [Low 3]. For accounts without a proxy, `connect` lines are per client connect, not per Telethon attempt [Low 4].
   - **A new "Diagnostics log" section:** the manifest key, the event table from step 4 with exactly its keys, what is never written, failure behaviour, no rotation, and the boundary (reconnects of direct accounts' download connections are not visible).
 - **README, worker section:** one paragraph on the log and the new fields.
 
@@ -420,8 +434,9 @@ A new offline suite over test_37 / test_49's harness (Telethon's real `_call` an
 5. **No change elsewhere** (criterion 5):
    - a client without `_tgdata_account_operation` notes nothing at the seam;
    - a flood of refusals stays within `MAX_HEALTH_EVENTS` and counts `health_dropped`.
-6. **Drop under history.** `GetHistoryRequest` failing with `IncompleteReadError` → `request` / `dc_id` / `connection: main` on the record (criterion 11).
-7. **Drop under a download connection.** The photo's data centre differs from the session's, and `_borrow_exported_sender` is stubbed to return a synthetic sender with `dc_id = 4` whose chunk fails with `IncompleteReadError` → `connection: download`, `dc_id: 4` (criterion 11).
+6. **Drop under history.** `GetHistoryRequest` failing with `IncompleteReadError` → `failed_at: {request, dc_id, connection: main}`, and no top-level `request` (criterion 11). [folded: Risk 2, robust]
+7. **Drop under a download connection.** The photo's data centre differs from the session's, and `_borrow_exported_sender` is stubbed to return a synthetic sender with `dc_id = 4` whose chunk fails with `IncompleteReadError` → `failed_at.connection: download`, `failed_at.dc_id: 4` (criterion 11).
+7b. **Telethon's own connection-ending classes** are each tagged when set on a chunk's future: `InvalidBufferError(429)`, `AuthKeyNotFound`, `SecurityError`, `InvalidChecksumError`, `TypeNotFoundError`. A canary asserts that `telethon.errors.common` still defines them with the expected bases. [folded: Risk 1, robust]
 8. **Nothing else gains the fields:** an RPC error keeps only #73's fields; a mid-read `ReadBudgetExceeded`; a `ProxyRefusedError` (criterion 12).
 9. **Off by default:** the real worker process without the key creates no file and leaves stderr empty (criterion 6).
 10. **On:** the real worker process with `diagnostics_log` writes `job_start`, `request` (history and file chunks), `file` and `job_end` lines, each with exactly its schema keys (criteria 7–8).
@@ -430,6 +445,8 @@ A new offline suite over test_37 / test_49's harness (Telethon's real `_call` an
 13. **The schema refuses leaks:** an unlisted key or a free-text value drops the line.
 
 Also: the smoke-tests README entry.
+
+[folded: Risk 1, robust] [folded: Risk 2, robust] — items 6, 7 and 7b above.
 
 ### Output
 
