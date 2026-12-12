@@ -281,6 +281,34 @@ It checks the internals the capture relies on:
 - `_proxy_connect`'s signature and its callers;
 - the `python_socks` gate.
 
+### Worker diagnostics (offline)
+
+`python -m tgdata.smoke_tests.test_53_worker_diagnostics` checks #82 with Telethon's
+real `_call` and download iterator over the synthetic sender, real files and the real
+worker process (test_38's harness), with sockets blocked. It covers four areas:
+
+- **File requests produce health frames:**
+  - a flood wait on a file is one `waiting` frame for `upload.GetFileRequest`, whether
+    marked or failing the read;
+  - a history flood wait is still one frame;
+  - a 503 `Timeout` and a file-reference error produce none;
+  - a later successful download sends the `ok`;
+  - clients that are not an owned operation's note nothing at the request seam.
+- **Where a connection failed:** `failed_at` (request, data centre, `main` or
+  `download`) for:
+  - a drop under a history page;
+  - a drop on a download connection Telethon borrowed after `FILE_MIGRATE`;
+  - each of Telethon's connection-ending classes, with a canary on their bases.
+
+  RPC, local and proxy errors never gain it.
+- **The diagnostics log:**
+  - off by default: no file, stderr empty;
+  - on with the manifest key: schema lines only, with no secret, path or IP;
+  - media lines (a marked file, chunk bytes);
+  - the schema drops free text and unknown keys;
+  - a log that stops writing never changes a job.
+- **The manifest key is validated.**
+
 ### Run Individual Test:
 ```bash
 # Basic tests
