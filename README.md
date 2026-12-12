@@ -56,6 +56,16 @@ reply/exit semantics and session-store bootstrap. Try
 `python examples/reading_worker.py --demo` for an offline process demonstration.
 Scheduling, result storage and continuation acknowledgments stay with the caller.
 
+**When a read fails or hangs**, the worker says more:
+- **Flood waits on files** produce health frames, as they do on history requests.
+- **A dropped connection** names where it happened in its error, as `failed_at`: the
+  request, the data centre and the connection.
+- **An optional log.** `"diagnostics_log": "<file>"` in the manifest turns on
+  sanitised JSON lines covering jobs, connects, every request and every file. They
+  never hold message text, file references, credentials, proxy addresses or IPs.
+
+See "Diagnostics log" in [docs/worker.md](docs/worker.md).
+
 ## Authentication
 
 Use terminal login for a local first run, or the explicit `LoginFlow` API for

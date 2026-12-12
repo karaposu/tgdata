@@ -27,10 +27,12 @@ from telethon.errors import (
     FloodWaitError, AuthKeyUnregisteredError, UnauthorizedError, AuthKeyError, RPCError, MultiError,
 )
 from telethon.sessions import StringSession
+from telethon.errors import common as _telethon_common
 from telethon.network.connection.tcpfull import ConnectionTcpFull as _TelethonTcpFull
 
-from . import health
+from . import diagnostics, health
 from .health import telegram_error_name as _telegram_error_name
+from .owned_health import _request_key
 from .models import ConnectionConfig, RateLimitInfo
 from .session_store import StoredSession
 from .budget_client import BudgetClientMixin
@@ -107,6 +109,11 @@ class _PerCallFloodThreshold:
             _PER_CALL_FLOOD_THRESHOLD.reset(token)
 
 
+# The request __call__ is sending, while it is in flight: _RequestSeam (below,
+# on _call) skips the evidence __call__ already notes for it (issue #82).
+_VIA_CALL = contextvars.ContextVar('tgdata_via_call', default=None)
+
+
 class _AnswerEvidence:
     """Notes every request Telegram answers, for the health events (issue #4).
 
@@ -115,21 +122,110 @@ class _AnswerEvidence:
     merely completing is not that — a concurrent call may have been answered
     before the verdict, and some calls send no request at all. Every request
     tgdata sends passes through the client's __call__, so this is where an
-    answer is observed. Requests Telethon sends past __call__ (an exported
-    sender for media on another data centre) count as no evidence, which can
-    only delay an "ok", never fake one. Verified owned calls also observe raw
-    RPC failures here, before a higher-level operation can handle them."""
+    answer is observed. Requests Telethon sends past __call__ (file chunks,
+    including those on a download connection to another data centre) are
+    noted by _RequestSeam instead, for owned operations only (issue #82); for
+    other clients they count as no evidence, which can only delay an "ok",
+    never fake one. Verified owned calls also observe raw RPC failures here,
+    before a higher-level operation can handle them."""
 
     async def __call__(self, request, ordered=False, flood_sleep_threshold=None):
         evidence = health.capture_request_evidence(self, request)
+        token = _VIA_CALL.set(request)
         try:
             result = await super().__call__(request, ordered=ordered,
                                             flood_sleep_threshold=flood_sleep_threshold)
         except (RPCError, MultiError) as exc:
             health.note_rpc_error(self, exc)
             raise
+        finally:
+            _VIA_CALL.reset(token)
         health.note_answer(self, request, evidence)
         return result
+
+
+# What Telethon hands an in-flight request when its connection ends
+# (MTProtoSender._disconnect(error=...)): network errors and end of stream, and
+# its own protocol-level classes — InvalidBufferError (a BufferError: the
+# transport-level 429 flood, the 404 unknown key), AuthKeyNotFound,
+# SecurityError, InvalidChecksumError, TypeNotFoundError. tgdata's own local
+# errors are RuntimeError / ValueError and never match. test_53's canary pins it.
+_CONNECTION_ENDED = (OSError, EOFError, BufferError) + tuple(
+    cls for cls in (getattr(_telethon_common, name, None) for name in
+                    ('AuthKeyNotFound', 'SecurityError', 'InvalidChecksumError', 'TypeNotFoundError'))
+    if cls is not None)
+
+
+def _where(client, sender, request):
+    """(request name, data-centre number, 'main' | 'download') for a request
+    sent on `sender`: the client's own connection, or a download connection to
+    another data centre (Telethon sets its .dc_id). Never an address."""
+    main = sender is getattr(client, '_sender', None)
+    dc_id = getattr(client.session, 'dc_id', None) if main else getattr(sender, 'dc_id', None)
+    return (_request_key(request) if not isinstance(request, (list, tuple)) else None,
+            dc_id if type(dc_id) is int else None, 'main' if main else 'download')
+
+
+class _RequestSeam:
+    """Outermost on _call (issue #82): every request Telethon sends passes here
+    with its raw sender, file chunks included — those never pass __call__.
+
+    Three things, each a no-op unless it applies:
+      owned evidence  for a request that did not come through __call__ (a file
+                      chunk) on an owned operation's client: the same capture /
+                      answer / RPC-error notes __call__ makes, so a flood wait on
+                      a file is one health event and an answered chunk is
+                      recovery evidence. Legacy and pool clients are untouched.
+      failure tag     a connection-ending error is tagged, innermost first, with
+                      where it happened: _where() above. The worker reports it
+                      as `failed_at` on operation_error.
+      diagnostics     one `request` line, when a worker job is being logged."""
+
+    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+        noted = _VIA_CALL.get() is request
+        owned = not noted and getattr(self, '_tgdata_account_operation', None) is not None
+        evidence = health.capture_request_evidence(self, request) if owned else None
+        started = time.monotonic() if diagnostics.active() else None
+        try:
+            result = await super()._call(sender, request, ordered=ordered,
+                                         flood_sleep_threshold=flood_sleep_threshold)
+        except (RPCError, MultiError) as exc:
+            if owned:
+                health.note_rpc_error(self, exc)
+            if started is not None:
+                self._seam_line(sender, request, started, exc)
+            raise
+        except Exception as exc:
+            if isinstance(exc, _CONNECTION_ENDED) and getattr(exc, '_tgdata_failed_at', None) is None:
+                try:
+                    exc._tgdata_failed_at = _where(self, sender, request)
+                except Exception:  # noqa: BLE001 — an error that refuses attributes stays untagged
+                    pass
+            if started is not None:
+                self._seam_line(sender, request, started, exc)
+            raise
+        if owned:
+            health.note_answer(self, request, evidence)
+        if started is not None:
+            self._seam_line(sender, request, started, None, result)
+        return result
+
+    def _seam_line(self, sender, request, started, error, result=None):
+        try:
+            name, dc_id, connection = _where(self, sender, request)
+            if error is None:
+                outcome, data = 'ok', getattr(result, 'bytes', None)
+            else:
+                outcome = (_telegram_error_name(error) if isinstance(error, RPCError)
+                           else type(error).__name__)
+                data = None
+            seconds = getattr(error, 'seconds', None) if error is not None else None
+            diagnostics.emit('request', request=name, dc_id=dc_id, connection=connection,
+                             outcome=outcome, elapsed_ms=diagnostics.elapsed_ms(started),
+                             wait_seconds=seconds if type(seconds) is int else None,
+                             bytes=len(data) if isinstance(data, (bytes, bytearray)) else None)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @functools.lru_cache(maxsize=None)
@@ -140,7 +236,7 @@ def _client_class(base):
     admission, optional read budgets and per-call flood thresholds
     in front of it. Cached per base."""
     return type(f"Tgdata{base.__name__}",
-                (_ProxyAnswerClient, _AnswerEvidence, JoinClientMixin, BudgetClientMixin,
+                (_ProxyAnswerClient, _AnswerEvidence, _RequestSeam, JoinClientMixin, BudgetClientMixin,
                  BatchHeartbeatMixin, _PerCallFloodThreshold, base), {})
 
 
@@ -289,8 +385,12 @@ class _ProxyAnswer:
             sock = await super()._proxy_connect(*args, **kwargs)
         except Exception as error:
             self._tgdata_proxy_failure = _proxy_failure(error, self._proxy)
+            failure = self._tgdata_proxy_failure
+            diagnostics.emit('proxy_handshake', dc_id=getattr(self, '_dc_id', None),
+                             outcome=failure['proxy_failure'] if failure else 'failed')
             raise
         self._tgdata_proxy_failure = None
+        diagnostics.emit('proxy_handshake', dc_id=getattr(self, '_dc_id', None), outcome='ok')
         return sock
 
 
@@ -317,13 +417,19 @@ class _ProxyAnswerClient:
         before = getattr(getattr(self, '_sender', None), '_connection', None)
         failure = None
         try:
-            return await super().connect()
-        except Exception:
+            result = await super().connect()
+        except Exception as error:
             current = getattr(getattr(self, '_sender', None), '_connection', None)
             if current is not before:
                 failure = getattr(current, '_tgdata_proxy_failure', None)
             if failure is None:
+                diagnostics.emit('connect', outcome=type(error).__name__)
                 raise
+        else:
+            diagnostics.emit('connect', outcome='ok')
+            return result
+        diagnostics.emit('connect', outcome='ProxyRefusedError', proxy_failure=failure['proxy_failure'],
+                         proxy_status=failure.get('proxy_status'))
         raise ProxyRefusedError(**failure)
 
 

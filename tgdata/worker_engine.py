@@ -7,11 +7,13 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import time
 from uuid import uuid4
 
 import telethon
 from telethon import utils
 
+from . import diagnostics
 from .batch_engine import BatchEngine
 from .group_operations import _parse_target, _resolve, GroupReferenceError, GroupResponseError
 from .join_budget import JoinBudget
@@ -105,9 +107,10 @@ class Worker:
     """
 
     def __init__(self, accounts, *, worker_id, read_budget, join_budget=None,
-                 media_directory=None):
+                 media_directory=None, diagnostics_log=None):
         if telethon.__version__ != '1.45.0':
             raise wire.WorkerError('unsupported_sdk')
+        self._diagnostics = None
         if type(worker_id) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', worker_id):
             raise wire.WorkerError('invalid_config', field='worker_id')
         if not isinstance(read_budget, ReadBudget):
@@ -147,6 +150,12 @@ class Worker:
                 raise wire.WorkerError('invalid_config', field='session')
             addresses.add(address)
             self._apps[account.account_id] = app
+        if diagnostics_log is not None:
+            # Opt-in sanitised JSON lines (issue #82); absent, nothing is written.
+            try:
+                self._diagnostics = diagnostics.DiagnosticsLog(os.fspath(diagnostics_log))
+            except (TypeError, ValueError, OSError):
+                raise wire.WorkerError('invalid_config', field='diagnostics_log') from None
 
     def _capture(self, event):
         collector = _CURRENT_JOB.get()
@@ -266,18 +275,28 @@ class Worker:
         app = self._apps.get(job.account_id)
         value = error = None
         try:
-            try:
-                if app is None:
-                    raise wire.WorkerError('unknown_account')
-                value = await self._perform(app, job)
-            except asyncio.CancelledError:
-                self.stopping = True
-                raise
-            except Exception as caught:
-                error = caught
-            finally:
-                if app is not None and app.connection_engine._account_cleanup_failure is not None:
+            with diagnostics.job_scope(self._diagnostics, job.request_id):
+                started = time.monotonic()
+                diagnostics.emit('job_start', operation=job.operation, account_id=job.account_id)
+                try:
+                    if app is None:
+                        raise wire.WorkerError('unknown_account')
+                    value = await self._perform(app, job)
+                except asyncio.CancelledError:
                     self.stopping = True
+                    raise
+                except Exception as caught:
+                    error = caught
+                finally:
+                    if app is not None and app.connection_engine._account_cleanup_failure is not None:
+                        self.stopping = True
+                if self._diagnostics is not None:
+                    try:
+                        detail = wire.describe_error(error) if error is not None else {}
+                        diagnostics.emit('job_end', ok=error is None, category=detail.get('category'),
+                                         type=detail.get('type'), elapsed_ms=diagnostics.elapsed_ms(started))
+                    except Exception:  # noqa: BLE001 — the log never replaces the job's result
+                        pass
             if app is not None:
                 deliveries = [task for monitor in app._account_health.values()
                               for task in monitor._tasks if task is not asyncio.current_task()]
@@ -299,5 +318,9 @@ class Worker:
         if self._busy:
             raise wire.WorkerError('worker_busy')
         self.stopping = True
-        for app in self._apps.values():
-            await app.close()
+        try:
+            for app in self._apps.values():
+                await app.close()
+        finally:
+            if self._diagnostics is not None:
+                self._diagnostics.close()

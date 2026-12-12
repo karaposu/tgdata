@@ -4,11 +4,12 @@ import asyncio
 from datetime import datetime, timezone
 import operator
 import os
+import time
 
 from telethon import errors as tl_errors, utils as tl_utils
 from telethon.tl import functions, types
 
-from . import health
+from . import diagnostics, health
 from .batch_files import download_blob, prepare_directory
 from .batch_heartbeat import heartbeat_scope
 from .message_batch import (
@@ -281,6 +282,8 @@ class BatchEngine:
                                 options = {} if _beat is None else {"progress_callback": lambda current, total: beat("media")}
                                 return await client.download_media(message, file=output, **options)
 
+                            started = time.monotonic() if diagnostics.active() else None
+                            line = dict(message_id=ident, media=media['kind'], declared_size=media['size'])
                             try:
                                 media['blob'] = await download_blob(media_directory, writer, expected_size=media['size'])
                             except Exception as error:
@@ -289,10 +292,20 @@ class BatchEngine:
                                 # with the same object, as before.
                                 mark = _file_refusal(error) if refused < max_refused_files else None
                                 if mark is None:
+                                    if started is not None:
+                                        diagnostics.emit('file', outcome=type(error).__name__,
+                                                         elapsed_ms=diagnostics.elapsed_ms(started), **line)
                                     raise
                                 media[_MARK] = mark
                                 refused += 1
                                 marked = True
+                                if started is not None:
+                                    diagnostics.emit('file', outcome='marked', error=mark['error'],
+                                                     elapsed_ms=diagnostics.elapsed_ms(started), **line)
+                            else:
+                                if started is not None:
+                                    diagnostics.emit('file', outcome='ok', bytes=media['blob']['size'],
+                                                     elapsed_ms=diagnostics.elapsed_ms(started), **line)
                         _validate_record(record, mode, marks=marked)
                         records.append(record)
                         beat("messages")
