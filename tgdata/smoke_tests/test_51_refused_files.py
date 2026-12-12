@@ -273,6 +273,11 @@ def timeout():
     return rpc_message_to_error(types.RpcError(-503, 'Timeout'), None)
 
 
+def file_waits(events):
+    # #82: a flood wait on a file request produces a health frame, marked or not.
+    return [(e['event']['verdict'], e['event']['request'], e['event']['wait_seconds']) for e in events]
+
+
 async def test_flood_wait_marks_the_file_and_the_read_continues():
     async with t37.Setup() as s:
         root = t49.enable(s)
@@ -281,7 +286,8 @@ async def test_flood_wait_marks_the_file_and_the_read_continues():
         error = flood()
         item.file_errors, item.attach_sent_request = {t49.ASSET_PHOTO: error}, True
         value, events = await s.call(**wparams(1))
-        assert value['ok'] and events == [] and value['partial_result'] is None
+        assert value['ok'] and value['partial_result'] is None
+        assert file_waits(events) == [('waiting', 'upload.GetFileRequest', 9)]  # #82
         assert isinstance(error.request, functions.InvokeWithoutUpdatesRequest)
         batch = verify(root, value['data'])
         assert batch.version == 2 and batch.stop_reason == 'limit' and batch.next_after_id == 102
@@ -320,7 +326,9 @@ async def test_cap_reraises_the_next_refusal_with_the_marked_prefix():
             return original(job, value, error, collector)
         s.worker._frames = frames
         value, events = await s.call(**wparams(1, limit=3))
-        assert not value['ok'] and events == [] and seen[-1] is second
+        assert not value['ok'] and seen[-1] is second
+        assert file_waits(events) == [('waiting', 'upload.GetFileRequest', 9),
+                                      ('waiting', 'upload.GetFileRequest', 11)]  # #82
         assert value['error']['wait_seconds'] == 11 and value['error']['request'] == 'upload.GetFileRequest'
         partial = verify(root, value['partial_result'])
         assert partial.version == 2 and partial.stop_reason == 'interrupted' and partial.next_after_id == 102

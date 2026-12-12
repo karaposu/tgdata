@@ -50,7 +50,7 @@ def load_inventory(path):
     value = wire.decode_json(raw)
     required = {'version', 'worker_id', 'read_budget', 'accounts'}
     if (type(value) is not dict or not required <= set(value)
-            or not set(value) <= required | {'join_budget', 'media_directory'}
+            or not set(value) <= required | {'join_budget', 'media_directory', 'diagnostics_log'}
             or type(value['version']) is not int or value['version'] != wire.VERSION):
         raise wire.WorkerError('invalid_config')
     rows = value['accounts']
@@ -73,6 +73,12 @@ def load_inventory(path):
     if value.get('media_directory') is not None:
         options['media_directory'] = _path(value['media_directory'], path.parent,
                                             'media_directory', must_exist=False)
+    if value.get('diagnostics_log') is not None:
+        # Opt-in sanitised diagnostics (issue #82): a file in an existing directory.
+        log = _path(value['diagnostics_log'], path.parent, 'diagnostics_log', must_exist=False)
+        if not log.parent.is_dir() or log.is_dir():
+            raise wire.WorkerError('invalid_config', field='diagnostics_log')
+        options['diagnostics_log'] = log
     return options
 
 
@@ -106,7 +112,7 @@ def _fatal(error, output, category='configuration_error'):
 
 
 def serve(accounts, *, worker_id, read_budget, join_budget=None,
-          media_directory=None, input_stream=None, output_stream=None):
+          media_directory=None, diagnostics_log=None, input_stream=None, output_stream=None):
     """Run in a dedicated process's main thread and return its exit code.
 
     A Python bootstrap can supply trusted session stores via WorkerAccount.
@@ -158,7 +164,8 @@ def serve(accounts, *, worker_id, read_budget, join_budget=None,
             handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, stop)
         worker = Worker(accounts, worker_id=worker_id, read_budget=read_budget,
-                        join_budget=join_budget, media_directory=media_directory)
+                        join_budget=join_budget, media_directory=media_directory,
+                        diagnostics_log=diagnostics_log)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         decoder = wire.RequestDecoder()

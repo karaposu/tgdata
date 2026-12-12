@@ -44,7 +44,8 @@ _CODES = frozenset(('invalid_json', 'invalid_envelope', 'invalid_request_id',
 _FIELDS = frozenset(('version', 'request_id', 'account_id', 'operation', 'params',
     'group_id', 'target', 'after_id', 'limit', 'start_date', 'end_date', 'worker_id',
     'accounts', 'config_path', 'session_store', 'label', 'read_budget', 'join_budget',
-    'session', 'input', 'output', 'download_media', 'media_directory', 'max_refused_files'))
+    'session', 'input', 'output', 'download_media', 'media_directory', 'max_refused_files',
+    'diagnostics_log'))
 _IDS = frozenset(('id', 'peer_id', 'user_id', 'account_id', 'expected_account_id',
                   'actual_account_id', 'bot_id', 'query_id', 'target', 'group'))
 _DECIMAL = re.compile(r'-?(?:0|[1-9][0-9]*)\Z')
@@ -307,6 +308,23 @@ def describe_error(error):
         request = _optional(lambda: owned_health._request_key(error.request))
         if type(request) is str and _REQUEST.fullmatch(request):
             result['request'] = request
+    if result['category'] == 'operation_error':
+        # Where a connection-ending failure happened (issue #82), as tagged at
+        # the client's _call seam: one nested object, so the top-level `request`
+        # stays exclusive to telegram_error (#73). A data-centre number, never
+        # an address.
+        where = _optional(lambda: error._tgdata_failed_at)
+        if type(where) is tuple and len(where) == 3:
+            request, dc_id, connection = where
+            failed_at = {}
+            if type(request) is str and _REQUEST.fullmatch(request):
+                failed_at['request'] = request
+            if type(dc_id) is int and 0 < dc_id < 1000:
+                failed_at['dc_id'] = dc_id
+            if connection in ('main', 'download'):
+                failed_at['connection'] = connection
+            if failed_at:
+                result['failed_at'] = failed_at
     return result
 
 
