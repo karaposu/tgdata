@@ -51,8 +51,8 @@ the shared ledger if another authorized component has already provisioned it.
 }
 ```
 
-The manifest accepts these keys and the optional `media_directory` described below;
-`join_budget` and account `label` are optional. `worker_id` is 1–64 ASCII letters/digits/`_`/`.`/`-`, starting with a
+The manifest accepts these keys, the optional `media_directory` and the optional
+`diagnostics_log`, both described below; `join_budget` and account `label` are optional. `worker_id` is 1–64 ASCII letters/digits/`_`/`.`/`-`, starting with a
 letter or digit. Labels are at most 128 characters. Account IDs are canonical
 positive decimal strings up to signed 64-bit maximum. Duplicate IDs, config
 paths and known shared session addresses are refused. This is local validation,
@@ -198,8 +198,9 @@ carries on:
   the read exactly as above.
 - **The cap:** the (N+1)th refusal in one read fails it with that refusal's own
   error, and `partial_result` holds the earlier records, marks included (version 2).
-- **No health event:** a marked file produces no health frame. The mark is its only
-  trace in the reply.
+- **Health:** a marked flood wait produces the same health frame as any flood wait on
+  a file request (`waiting`, `request: upload.GetFileRequest`); see "Read replies".
+  A marked 503 `Timeout` or file-reference error produces none, as for any request.
 - **Cost:** each refused 503 file costs about 20 s (Telegram's two timeouts plus
   Telethon's own sleeps and retry); a refused flood wait costs one request.
 
@@ -303,6 +304,19 @@ event in `event`; delivery is bounded, and `health_dropped` counts collected eve
 that could not be delivered. Health is observation, not the source result. The
 worker uses its own collector, with no caller callback able to replace a result.
 
+**File requests produce health frames too.** Telethon sends file chunks past the
+client call that history requests go through. tgdata notes them at the request
+layer underneath, so their verdicts are the same as every other request's:
+- A flood wait on a file produces one `waiting` frame for `upload.GetFileRequest`.
+  This holds whether the file is marked or fails the read.
+- A 503 `Timeout`, a 5xx and the 400 file-reference and location errors produce none.
+- A file's flood wait is often about that one file. A refused photo can be refused
+  every time while the next file downloads at once (#81). So `waiting` for
+  `upload.GetFileRequest` does not mean every download must wait.
+- A later job whose downloads succeed sends the `ok` recovery.
+- An account verdict on a download connection to another data centre is recorded
+  as for any request.
+
 Errors contain a category and exception type, plus selected fixed metadata such
 as budget status, expected/actual account IDs or wait seconds. They never include
 raw exception messages, reprs or tracebacks. Categories include `worker_error`,
@@ -316,6 +330,29 @@ named. The value is the innermost request's name, namespaced as in health frames
 has no namespace). Wrapper requests are unwrapped, and only the name is kept, never the request's
 content. The key is absent when the error carries no nameable request, and it appears only on
 `telegram_error`, not on errors that tgdata wraps.
+
+**`failed_at`: where a connection failure happened.** An `operation_error` caused by a
+connection ending under a request carries one nested object:
+
+```json
+{"category":"operation_error","type":"IncompleteReadError","failed_at":{"request":"upload.GetFileRequest","dc_id":4,"connection":"download"}}
+```
+
+- `request`: the innermost request in flight, named as above.
+- `dc_id`: the Telegram data centre, by number, never an address.
+- `connection`: either of
+  - `main`, the account's own connection;
+  - `download`, a connection Telethon opened to another data centre for a file.
+    Telethon reconnects those up to five times by itself before the error arrives.
+- **The failures it covers** are those that end a connection:
+  - network errors and end of stream (`IncompleteReadError`);
+  - Telethon's transport-level errors: `InvalidBufferError`, including the transport
+    flood, then `AuthKeyNotFound`, `SecurityError`, `InvalidChecksumError` and
+    `TypeNotFoundError`.
+- **It is not added to** tgdata's local errors, RPC errors or `proxy_error`.
+- **Each key is omitted** when it cannot be determined.
+- The top-level `request` stays exclusive to `telegram_error`. Code that acts on
+  failures naming `upload.GetFileRequest` (#81) keeps working.
 Authentication errors retain boolean `first_login` and `banned` flags. A `reason`
 appears only for a recognized SDK authentication code, such as `SESSION_REVOKED`
 or `AUTH_KEY_UNREGISTERED`, or an existing banned-account code. Unknown Telegram
@@ -444,6 +481,48 @@ The bootstrap must exit with that code. Its optional `input_stream`/`output_stre
 are binary; output must be unbuffered. A standard buffered binary output is unwrapped
 to its `.raw` stream. Do not add another buffering writer or print to protocol stdout.
 Worker CLI logging is disabled; sanitized protocol diagnostics are authoritative.
+`serve` and `Worker` also take `diagnostics_log` (below).
+
+## Diagnostics log (opt-in)
+
+With `"diagnostics_log": "worker-diagnostics.log"` in the manifest (relative to the
+manifest; its directory must exist), the worker appends sanitised JSON lines to that
+file. Without the key nothing is written anywhere but protocol frames, as before.
+Logging stays disabled either way: tgdata writes these lines itself, from its own hooks,
+and never forwards Telethon's or Python's log records, which carry IPs and can name the
+proxy.
+
+Every line has `time` (UTC) and `event`, then exactly that event's keys (absent ones
+`null`):
+
+| `event` | keys |
+|---|---|
+| `job_start` | `job`, `operation`, `account_id` |
+| `job_end` | `job`, `ok`, `category`, `type`, `elapsed_ms` |
+| `connect` | `job`, `outcome` (`ok` or the exception type), `proxy_failure`, `proxy_status` |
+| `proxy_handshake` | `job`, `dc_id`, `outcome` (`ok`, `refused`, `unreachable`, `timed_out`, `failed`) |
+| `request` | `job`, `request`, `dc_id`, `connection`, `outcome` (`ok`, Telegram's error name, or the exception type), `wait_seconds`, `bytes`, `elapsed_ms` |
+| `file` | `job`, `message_id`, `media`, `declared_size`, `outcome` (`ok`, `marked` or the exception type), `error`, `bytes`, `elapsed_ms` |
+
+`job` is the job's `request_id`. A file's progress is its `request` lines: one per
+chunk (`upload.GetFileRequest`, with `bytes`).
+
+- **Never written:** message text, file references or locations (only request
+  *names*), session names or keys, credentials, proxy URLs or hosts, `proxy_reason`,
+  or any IP. Every value must be `null`, a boolean, an integer, or a short token
+  (`[A-Za-z0-9_.:-]`, at most 128 characters); any other value drops the whole line.
+- **Failures:**
+  - a path that cannot be opened stops startup (`invalid_config`, field
+    `diagnostics_log`);
+  - a write that fails later turns the log off and changes nothing else.
+- **Keep it on local disk:** writes are synchronous. The file is never rotated
+  (use logrotate or similar).
+- **What is not visible:**
+  - For an account **without** a proxy, a `connect` line is one per client connect,
+    not per attempt. Reconnects that Telethon's download connections make on their
+    own are not visible.
+  - For an account with a proxy, every attempt, reconnects included, has a
+    `proxy_handshake` line.
 
 Offline suites37/38 use actual Telethon, SQLite, native disconnect tasks and real
 process pipes with synthetic transport and blocked sockets. Their 33 and 25 test
